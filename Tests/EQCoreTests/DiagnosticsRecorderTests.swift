@@ -1,4 +1,5 @@
 import EQAppCore
+import EQCoreC
 import Foundation
 import XCTest
 
@@ -143,5 +144,84 @@ final class DiagnosticsRecorderTests: XCTestCase {
 
         let fallback = DiagnosticsRecorder.defaultLogDirectory(environment: [:])
         XCTAssertTrue(fallback.path.hasSuffix("/Library/Logs/ContourEQ"))
+    }
+
+    func testVoiceExclusionEventAndHealthFieldsRoundTripAndLegacyDecode() throws {
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_VOICE_EXCLUSION_CHANGED), .voiceExclusionChanged)
+        XCTAssertEqual(EngineEventKind.voiceExclusionChanged.rawValue, "voice_exclusion_changed")
+
+        let recorder = DiagnosticsRecorder(directoryURL: tempDir)
+        let withVoice = DiagnosticStateSnapshot(
+            pid: 4242,
+            appVersion: "0.2.0",
+            updatedAt: "2026-12-12T02:30:37.400Z",
+            status: "running",
+            lastError: "",
+            device: .init(
+                uid: "BuiltInSpeakerDevice",
+                name: "MacBook Pro Speakers",
+                connection: "built_in",
+                sampleRate: 48_000,
+                isVirtual: false
+            ),
+            latency: .init(
+                sampleRate: 48_000,
+                requestedBufferFrames: 64,
+                effectiveBufferFrames: 64,
+                outputMs: 18.0,
+                totalMs: 20.3
+            ),
+            health: .init(
+                callbacks: 1000,
+                nonzeroCallbacks: 900,
+                overloadCount: 0,
+                recoveryCount: 1,
+                silentRecoveryCount: 0,
+                signalActive: false,
+                inputPeakDb: -120,
+                outputPeakDb: -120,
+                clippingPrevented: false,
+                excludedVoiceProcessCount: 1,
+                excludedVoiceProcesses: "net.whatsapp.WhatsApp (97168)"
+            ),
+            profile: .init(
+                id: "macbook-pro-speakers",
+                name: "MacBook Pro Speakers",
+                headroomMode: "punch",
+                isBypassed: false,
+                effectivePreampDb: -3.0
+            )
+        )
+        recorder.writeState(withVoice)
+        recorder.recordEvent(sampleEvent(
+            index: 1,
+            kind: .voiceExclusionChanged,
+            detail: "Bypassing active voice/duplex call directly to hardware: net.whatsapp.WhatsApp (97168)"
+        ))
+        recorder.flush()
+
+        let decoded = try XCTUnwrap(DiagnosticsRecorder.readState(from: tempDir))
+        XCTAssertEqual(decoded.health.excludedVoiceProcessCount, 1)
+        XCTAssertEqual(decoded.health.excludedVoiceProcesses, "net.whatsapp.WhatsApp (97168)")
+        XCTAssertEqual(decoded.recentEvents.last?.kind, .voiceExclusionChanged)
+
+        // Legacy state.json without excludedVoiceProcessCount/excludedVoiceProcesses decodes cleanly.
+        let legacyJSON = """
+        {
+          "appVersion": "0.2.0",
+          "device": {"connection": "built_in", "isVirtual": false, "name": "MacBook Pro Speakers", "sampleRate": 48000, "uid": "BuiltInSpeakerDevice"},
+          "health": {"callbacks": 10, "clippingPrevented": false, "inputPeakDb": -120, "nonzeroCallbacks": 5, "outputPeakDb": -120, "overloadCount": 0, "recoveryCount": 0, "signalActive": true, "silentRecoveryCount": 0},
+          "lastError": "",
+          "latency": {"effectiveBufferFrames": 64, "outputMs": 18, "requestedBufferFrames": 64, "sampleRate": 48000, "totalMs": 20.3},
+          "pid": 123,
+          "profile": {"effectivePreampDb": 0, "headroomMode": "clean", "id": "flat", "isBypassed": false, "name": "Flat"},
+          "recentEvents": [],
+          "status": "running",
+          "updatedAt": "2026-12-11T21:00:00.000Z"
+        }
+        """
+        let legacyDecoded = try JSONDecoder().decode(DiagnosticStateSnapshot.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacyDecoded.health.excludedVoiceProcessCount, 0)
+        XCTAssertEqual(legacyDecoded.health.excludedVoiceProcesses, "")
     }
 }

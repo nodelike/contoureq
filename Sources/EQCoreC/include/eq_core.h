@@ -26,6 +26,9 @@ extern "C" {
 #define EQ_SILENT_RECOVERY_TICKS 2
 #define EQ_SILENT_PERMISSION_TICKS 3
 #define EQ_RECENT_SIGNAL_WINDOW_MS 5000
+#define EQ_VOICE_CALL_ENTER_DEBOUNCE_MS 150
+#define EQ_VOICE_CALL_EXIT_HOLD_MS 1500
+#define EQ_MAX_EXCLUDED_VOICE_PROCESSES 16
 
 static const float EQ_BAND_FREQUENCIES[EQ_NUM_BANDS] = {
     32.0f, 64.0f, 125.0f, 250.0f, 500.0f,
@@ -82,6 +85,8 @@ typedef struct EqMetrics {
     uint64_t silent_recovery_count;
     bool signal_active;
     bool clipping_prevented;
+    uint32_t excluded_voice_process_count;
+    char excluded_voice_processes[256];
     char active_device_uid[256];
     char active_device_name[256];
     char last_error[256];
@@ -102,7 +107,8 @@ typedef enum EqEngineEventKind {
     EQ_EVENT_SERVICE_RESTARTED = 11,
     EQ_EVENT_SLEEP = 12,
     EQ_EVENT_WAKE = 13,
-    EQ_EVENT_ERROR = 14
+    EQ_EVENT_ERROR = 14,
+    EQ_EVENT_VOICE_EXCLUSION_CHANGED = 15
 } EqEngineEventKind;
 
 typedef struct EqEngineEvent {
@@ -227,6 +233,35 @@ typedef struct EqSilentTapPolicy {
     uint32_t recovery_attempts;
 } EqSilentTapPolicy;
 
+typedef struct EqProcessAudioActivity {
+    uint32_t process_object_id;
+    bool is_self;
+    bool running_input;
+    bool running_output;
+    bool has_input_device;
+    bool outputs_to_target;
+} EqProcessAudioActivity;
+
+typedef enum EqVoiceExclusionAction {
+    EQ_VOICE_EXCLUSION_NO_CHANGE = 0,
+    EQ_VOICE_EXCLUSION_ENTER = 1,
+    EQ_VOICE_EXCLUSION_EXIT = 2,
+    EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD = 3
+} EqVoiceExclusionAction;
+
+typedef struct EqVoiceExclusionEntry {
+    uint32_t process_object_id;
+    bool active_now;
+    int64_t inactive_since_ms;
+} EqVoiceExclusionEntry;
+
+typedef struct EqVoiceExclusionPolicy {
+    EqVoiceExclusionEntry entries[EQ_MAX_EXCLUDED_VOICE_PROCESSES];
+    uint32_t count;
+    uint32_t applied_ids[EQ_MAX_EXCLUDED_VOICE_PROCESSES];
+    uint32_t applied_count;
+} EqVoiceExclusionPolicy;
+
 bool eq_transport_is_wireless(uint32_t transport_type);
 uint32_t eq_engine_effective_buffer_frames(
     uint32_t target_frames,
@@ -260,6 +295,25 @@ EqSilentTapAction eq_silent_tap_evaluate(
     EqSilentTapPolicy* state,
     bool session_has_signal,
     bool other_process_playing
+);
+bool eq_process_is_duplex_voice_candidate(const EqProcessAudioActivity* activity);
+void eq_voice_exclusion_reset(EqVoiceExclusionPolicy* state);
+void eq_voice_exclusion_mark_applied(
+    EqVoiceExclusionPolicy* state,
+    const uint32_t* applied_ids,
+    size_t applied_count
+);
+EqVoiceExclusionAction eq_voice_exclusion_evaluate(
+    EqVoiceExclusionPolicy* state,
+    const uint32_t* observed_ids,
+    size_t observed_count,
+    int64_t now_ms,
+    int64_t* out_next_check_ms
+);
+size_t eq_voice_exclusion_desired_ids(
+    const EqVoiceExclusionPolicy* state,
+    uint32_t* out_ids,
+    size_t max_ids
 );
 
 #ifdef __cplusplus

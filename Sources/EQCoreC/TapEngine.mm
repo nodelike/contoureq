@@ -215,11 +215,82 @@ AudioObjectID translateOwnProcess() {
                : kAudioObjectUnknown;
 }
 
-bool otherProcessPlaysTo(AudioObjectID device) {
+bool isExcludedProcess(AudioObjectID process, const uint32_t* excluded_ids, size_t excluded_count) {
+    if (!excluded_ids || excluded_count == 0) return false;
+    for (size_t i = 0; i < excluded_count; ++i) {
+        if (excluded_ids[i] == static_cast<uint32_t>(process)) return true;
+    }
+    return false;
+}
+
+std::string describeProcess(AudioObjectID process) {
+    pid_t pid = 0;
+    const bool has_pid = getProp(process, kAudioProcessPropertyPID, pid);
+    NSString* bundle = getPropString(process, kAudioProcessPropertyBundleID);
+    if (bundle && bundle.length > 0) {
+        if (has_pid && pid > 0) {
+            return std::string(bundle.UTF8String) + " (" + std::to_string(pid) + ")";
+        }
+        return std::string(bundle.UTF8String);
+    }
+    if (has_pid && pid > 0) {
+        return "pid:" + std::to_string(pid);
+    }
+    return "proc:" + std::to_string(static_cast<uint32_t>(process));
+}
+
+std::string formatProcessSummary(const std::vector<uint32_t>& process_ids) {
+    std::string out;
+    for (size_t i = 0; i < process_ids.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += describeProcess(static_cast<AudioObjectID>(process_ids[i]));
+    }
+    return out;
+}
+
+std::vector<uint32_t> collectDuplexVoiceProcesses(AudioObjectID device, AudioObjectID self) {
+    std::vector<uint32_t> candidates;
+    if (device == kAudioObjectUnknown) return candidates;
+
+    for (AudioObjectID process : getObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList)) {
+        EqProcessAudioActivity activity{};
+        activity.process_object_id = static_cast<uint32_t>(process);
+        activity.is_self = (process == self);
+        if (activity.is_self) continue;
+
+        UInt32 running_in = 0;
+        UInt32 running_out = 0;
+        activity.running_input = getProp(process, kAudioProcessPropertyIsRunningInput, running_in) && running_in != 0;
+        activity.running_output =
+            getProp(process, kAudioProcessPropertyIsRunningOutput, running_out) && running_out != 0;
+        if (!activity.running_input || !activity.running_output) continue;
+
+        const auto inputs = getObjectList(process, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput);
+        activity.has_input_device = !inputs.empty();
+        if (!activity.has_input_device) continue;
+
+        const auto outputs = getObjectList(process, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput);
+        activity.outputs_to_target = std::find(outputs.begin(), outputs.end(), device) != outputs.end();
+
+        if (eq_process_is_duplex_voice_candidate(&activity)) {
+            candidates.push_back(activity.process_object_id);
+        }
+    }
+
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    if (candidates.size() > EQ_MAX_EXCLUDED_VOICE_PROCESSES) {
+        candidates.resize(EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+    }
+    return candidates;
+}
+
+bool otherProcessPlaysTo(AudioObjectID device, const uint32_t* excluded_ids = nullptr, size_t excluded_count = 0) {
     const AudioObjectID self = translateOwnProcess();
     for (AudioObjectID process : getObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList)) {
         UInt32 running = 0;
-        if (process == self || !getProp(process, kAudioProcessPropertyIsRunningOutput, running) || !running) continue;
+        if (process == self || isExcludedProcess(process, excluded_ids, excluded_count)) continue;
+        if (!getProp(process, kAudioProcessPropertyIsRunningOutput, running) || !running) continue;
         const auto outputs = getObjectList(process, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput);
         if (std::find(outputs.begin(), outputs.end(), device) != outputs.end()) return true;
     }
@@ -448,8 +519,18 @@ struct EqEngine {
     NSString* notified_uid = nil;
     double built_rate = 0.0;
 
+    struct ObservedProcess {
+        AudioObjectID object_id = kAudioObjectUnknown;
+        AudioObjectPropertyListenerBlock in_running = nil;
+        AudioObjectPropertyListenerBlock out_running = nil;
+        AudioObjectPropertyListenerBlock in_devices = nil;
+        AudioObjectPropertyListenerBlock out_devices = nil;
+    };
+
     AudioObjectPropertyListenerBlock default_listener = nil;
     AudioObjectPropertyListenerBlock restart_listener = nil;
+    AudioObjectPropertyListenerBlock process_list_listener = nil;
+    std::vector<ObservedProcess> observed_processes;
     AudioObjectPropertyListenerBlock rate_listener = nil;
     AudioObjectID rate_listener_device = kAudioObjectUnknown;
     AudioObjectPropertyListenerBlock alive_listener = nil;
@@ -471,6 +552,10 @@ struct EqEngine {
     uint64_t rate_generation = 0;
     uint64_t overload_generation = 0;
     uint64_t alive_generation = 0;
+    uint64_t voice_generation = 0;
+    bool voice_enter_pending = false;
+    AudioObjectID voice_exclusion_target = kAudioObjectUnknown;
+    EqVoiceExclusionPolicy voice_exclusion{};
     bool overload_pending = false;
     EqOverloadBackoff overload_backoff{};
     EqOverloadBurst overload_burst{};
@@ -660,7 +745,41 @@ struct EqEngine {
             return failure("Core Audio has no process object for ContourEQ; refusing to create a tap that includes itself");
         }
 
-        CATapDescription* description = [[CATapDescription alloc] initExcludingProcesses:@[ @(self) ]
+        syncProcessListeners();
+
+        const std::vector<uint32_t> previous_applied(
+            voice_exclusion.applied_ids, voice_exclusion.applied_ids + voice_exclusion.applied_count);
+        if (voice_exclusion_target != output) {
+            eq_voice_exclusion_reset(&voice_exclusion);
+            voice_exclusion_target = output;
+        }
+
+        const auto live_processes =
+            getObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList);
+        std::vector<uint32_t> applied_voice = collectDuplexVoiceProcesses(output, self);
+        uint32_t desired_buf[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+        const size_t desired_count =
+            eq_voice_exclusion_desired_ids(&voice_exclusion, desired_buf, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+        for (size_t i = 0; i < desired_count; ++i) {
+            const AudioObjectID id = static_cast<AudioObjectID>(desired_buf[i]);
+            if (id == self || id == kAudioObjectUnknown) continue;
+            if (std::find(live_processes.begin(), live_processes.end(), id) != live_processes.end()) {
+                applied_voice.push_back(desired_buf[i]);
+            }
+        }
+        std::sort(applied_voice.begin(), applied_voice.end());
+        applied_voice.erase(std::unique(applied_voice.begin(), applied_voice.end()), applied_voice.end());
+        if (applied_voice.size() > EQ_MAX_EXCLUDED_VOICE_PROCESSES) {
+            applied_voice.resize(EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+        }
+
+        NSMutableArray<NSNumber*>* excluded = [NSMutableArray arrayWithCapacity:1 + applied_voice.size()];
+        [excluded addObject:@(self)];
+        for (uint32_t voice_id : applied_voice) {
+            [excluded addObject:@(voice_id)];
+        }
+
+        CATapDescription* description = [[CATapDescription alloc] initExcludingProcesses:excluded
                                                                            andDeviceUID:output_uid
                                                                              withStream:0];
         description.name = @"ContourEQ Process Tap";
@@ -761,6 +880,31 @@ struct EqEngine {
         updateLatency(rate);
         health = {.callbacks = session_start_cb, .session_start_nonzero = session_start_nz, .stalled_ticks = 0};
 
+        eq_voice_exclusion_mark_applied(&voice_exclusion, applied_voice.data(), applied_voice.size());
+        const std::string voice_summary = formatProcessSummary(applied_voice);
+        withMetrics([&](EqMetrics& m) {
+            m.excluded_voice_process_count = static_cast<uint32_t>(applied_voice.size());
+            std::snprintf(m.excluded_voice_processes, sizeof(m.excluded_voice_processes), "%s",
+                          voice_summary.c_str());
+        });
+        if (applied_voice != previous_applied) {
+            const std::string detail = applied_voice.empty()
+                                           ? "Restored full system tap (no active duplex voice calls)"
+                                           : ("Bypassing active voice/duplex call directly to hardware: " + voice_summary);
+            emitEvent(EQ_EVENT_VOICE_EXCLUSION_CHANGED, detail);
+        }
+
+        // If any applied process is already in exit-hold, re-arm the hold check timer.
+        int64_t hold_check_ms = 0;
+        const std::vector<uint32_t> active_now = collectDuplexVoiceProcesses(output, self);
+        if (eq_voice_exclusion_evaluate(&voice_exclusion, active_now.data(), active_now.size(), monotonicNowMs(),
+                                        &hold_check_ms) == EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD) {
+            const int64_t delay_ms = std::max<int64_t>(50, hold_check_ms);
+            scheduleAfter(delay_ms, voice_generation, ^(EqEngine* engine) {
+                engine->reconcileVoiceExclusions(false);
+            });
+        }
+
         uint32_t actual_frames = effective_frames;
         double total_latency_ms = 0.0;
         withMetrics([&](const EqMetrics& m) {
@@ -772,9 +916,11 @@ struct EqEngine {
             engineLog(),
             "Tap live: device=%{public}s uid=%{public}s transport=%{public}s rate=%{public}.0f "
             "buffer(req=%{public}u eff=%{public}u actual=%{public}u) tap=%{public}u agg=%{public}u "
-            "total_latency=%{public}.2fms",
+            "total_latency=%{public}.2fms excluded_voice=%{public}u (%{public}s)",
             device.name, device.uid, transport.c_str(), rate, target_frames, effective_frames, actual_frames,
-            static_cast<unsigned int>(tap), static_cast<unsigned int>(aggregate), total_latency_ms);
+            static_cast<unsigned int>(tap), static_cast<unsigned int>(aggregate), total_latency_ms,
+            static_cast<unsigned int>(applied_voice.size()),
+            voice_summary.empty() ? "none" : voice_summary.c_str());
         return {Phase::Live, EQ_STATUS_RUNNING, std::string("Running on ") + device.name};
     }
 
@@ -870,6 +1016,8 @@ struct EqEngine {
         ++rate_generation;
         ++overload_generation;
         ++alive_generation;
+        ++voice_generation;
+        voice_enter_pending = false;
         ++audio_session;
         overload_pending = false;
         removeRateListener();
@@ -1118,9 +1266,14 @@ struct EqEngine {
     void serviceRestarted() {
         if (phase == Phase::Idle) return;
         os_log_error(engineLog(), "Core Audio service restarted; tearing down and rescheduling");
+        removeProcessListeners();
         removeSystemListeners();
         teardownAudio();
+        eq_voice_exclusion_reset(&voice_exclusion);
+        voice_exclusion_target = kAudioObjectUnknown;
+        clearExcludedVoiceMetrics();
         addSystemListeners();
+        syncProcessListeners();
         withMetrics([](EqMetrics& m) { ++m.recovery_count; });
         emitEvent(EQ_EVENT_SERVICE_RESTARTED, "Core Audio service restarted");
         if (phase != Phase::Asleep) scheduleRebuild(kServiceRestartDelayMs, "Core Audio service restarted");
@@ -1131,7 +1284,12 @@ struct EqEngine {
         os_log_info(engineLog(), "System going to sleep; releasing tap");
         phase = Phase::Asleep;
         ++rebuild_generation;
+        ++voice_generation;
+        voice_enter_pending = false;
         teardownAudio();
+        eq_voice_exclusion_reset(&voice_exclusion);
+        voice_exclusion_target = kAudioObjectUnknown;
+        clearExcludedVoiceMetrics();
         setStatus(EQ_STATUS_RECOVERING, "System going to sleep");
         emitEvent(EQ_EVENT_SLEEP, "System going to sleep");
     }
@@ -1145,6 +1303,88 @@ struct EqEngine {
         scheduleRebuild(kWakeDelayMs, "System woke from sleep");
     }
 
+    void clearExcludedVoiceMetrics() {
+        withMetrics([](EqMetrics& m) {
+            m.excluded_voice_process_count = 0;
+            m.excluded_voice_processes[0] = '\0';
+        });
+    }
+
+    void processListChanged() {
+        if (phase == Phase::Idle || phase == Phase::Asleep) return;
+        syncProcessListeners();
+        reconcileVoiceExclusions(true);
+    }
+
+    void processActivityChanged() {
+        if (phase != Phase::Live) return;
+        reconcileVoiceExclusions(true);
+    }
+
+    void reconcileVoiceExclusions(bool allow_enter_debounce) {
+        if (phase != Phase::Live || target == kAudioObjectUnknown) return;
+        const AudioObjectID self = translateOwnProcess();
+        const std::vector<uint32_t> observed = collectDuplexVoiceProcesses(target, self);
+        int64_t next_check_ms = 0;
+        const EqVoiceExclusionAction action = eq_voice_exclusion_evaluate(
+            &voice_exclusion, observed.data(), observed.size(), monotonicNowMs(), &next_check_ms);
+
+        switch (action) {
+            case EQ_VOICE_EXCLUSION_NO_CHANGE:
+                ++voice_generation;
+                voice_enter_pending = false;
+                return;
+            case EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD: {
+                voice_enter_pending = false;
+                const int64_t delay_ms = std::max<int64_t>(50, next_check_ms);
+                scheduleAfter(delay_ms, voice_generation, ^(EqEngine* engine) {
+                    engine->reconcileVoiceExclusions(false);
+                });
+                return;
+            }
+            case EQ_VOICE_EXCLUSION_ENTER: {
+                if (allow_enter_debounce) {
+                    if (voice_enter_pending) return;
+                    voice_enter_pending = true;
+                    scheduleAfter(EQ_VOICE_CALL_ENTER_DEBOUNCE_MS, voice_generation, ^(EqEngine* engine) {
+                        engine->voice_enter_pending = false;
+                        engine->reconcileVoiceExclusions(false);
+                    });
+                    return;
+                }
+                ++voice_generation;
+                voice_enter_pending = false;
+                uint32_t desired_buf[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+                const size_t desired_count = eq_voice_exclusion_desired_ids(
+                    &voice_exclusion, desired_buf, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+                const std::vector<uint32_t> desired(desired_buf, desired_buf + desired_count);
+                const std::string summary = formatProcessSummary(desired);
+                os_log_info(engineLog(),
+                            "Duplex voice/VPIO call detected; excluding from tap: %{public}s",
+                            summary.c_str());
+                rebuild("Voice call active (" + summary + ")", EQ_REBUILD_SETTLE_MS);
+                return;
+            }
+            case EQ_VOICE_EXCLUSION_EXIT: {
+                ++voice_generation;
+                voice_enter_pending = false;
+                uint32_t desired_buf[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+                const size_t desired_count = eq_voice_exclusion_desired_ids(
+                    &voice_exclusion, desired_buf, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+                const std::vector<uint32_t> desired(desired_buf, desired_buf + desired_count);
+                const std::string summary = formatProcessSummary(desired);
+                if (desired.empty()) {
+                    os_log_info(engineLog(), "Duplex voice/VPIO call ended; restoring full system tap");
+                    rebuild("Voice call ended", EQ_REBUILD_SETTLE_MS);
+                } else {
+                    os_log_info(engineLog(), "Duplex voice/VPIO exclusion updated: %{public}s", summary.c_str());
+                    rebuild("Voice call updated (" + summary + ")", EQ_REBUILD_SETTLE_MS);
+                }
+                return;
+            }
+        }
+    }
+
     void watchdogTick() {
         if (phase == Phase::Failed) {
             if (++backoff.retry_ticks < backoff.retry_limit) return;
@@ -1154,9 +1394,14 @@ struct EqEngine {
         }
         if (phase != Phase::Live) return;
 
-        // With tap auto-start the IOProc may idle until some process plays audio,
-        // so a stall only counts while another process is playing to the tapped device.
-        const bool playing = otherProcessPlaysTo(target);
+        // Reconcile duplex voice-call exclusions as a low-cost fallback if CoreAudio drops a notification.
+        reconcileVoiceExclusions(true);
+        if (phase != Phase::Live) return;
+
+        // With tap auto-start the IOProc may idle until some non-excluded process plays audio,
+        // so a stall only counts while a tapped process is playing to the target device.
+        const bool playing =
+            otherProcessPlaysTo(target, voice_exclusion.applied_ids, voice_exclusion.applied_count);
         const uint64_t callbacks = io.callbacks.load(std::memory_order_relaxed);
         if (callbacks != health.callbacks) {
             health.callbacks = callbacks;
@@ -1233,19 +1478,21 @@ struct EqEngine {
     // ---- listeners ---------------------------------------------------------
 
     bool installListener(AudioObjectID object, AudioObjectPropertySelector selector,
-                         AudioObjectPropertyListenerBlock __strong& slot, dispatch_block_t handler) {
+                         AudioObjectPropertyListenerBlock __strong& slot, dispatch_block_t handler,
+                         AudioObjectPropertyScope scope = kAudioObjectPropertyScopeGlobal) {
         if (slot) return true;
         AudioObjectPropertyListenerBlock block = ^(UInt32, const AudioObjectPropertyAddress*) { handler(); };
-        const auto addr = propAddress(selector);
+        const auto addr = propAddress(selector, scope);
         if (AudioObjectAddPropertyListenerBlock(object, &addr, control, block) != noErr) return false;
         slot = block;
         return true;
     }
 
     void removeListener(AudioObjectID object, AudioObjectPropertySelector selector,
-                        AudioObjectPropertyListenerBlock __strong& slot) {
+                        AudioObjectPropertyListenerBlock __strong& slot,
+                        AudioObjectPropertyScope scope = kAudioObjectPropertyScopeGlobal) {
         if (!slot) return;
-        const auto addr = propAddress(selector);
+        const auto addr = propAddress(selector, scope);
         AudioObjectRemovePropertyListenerBlock(object, &addr, control, slot);
         slot = nil;
     }
@@ -1258,11 +1505,79 @@ struct EqEngine {
         installListener(kAudioObjectSystemObject, kAudioHardwarePropertyServiceRestarted, restart_listener, ^{
             if (token->engine) token->engine->serviceRestarted();
         });
+        installListener(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList, process_list_listener, ^{
+            if (token->engine) {
+                @autoreleasepool {
+                    token->engine->processListChanged();
+                }
+            }
+        });
     }
 
     void removeSystemListeners() {
         removeListener(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, default_listener);
         removeListener(kAudioObjectSystemObject, kAudioHardwarePropertyServiceRestarted, restart_listener);
+        removeListener(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList, process_list_listener);
+    }
+
+    void detachObservedProcess(ObservedProcess& entry) {
+        removeListener(entry.object_id, kAudioProcessPropertyIsRunningInput, entry.in_running);
+        removeListener(entry.object_id, kAudioProcessPropertyIsRunningOutput, entry.out_running);
+        removeListener(entry.object_id, kAudioProcessPropertyDevices, entry.in_devices,
+                       kAudioObjectPropertyScopeInput);
+        removeListener(entry.object_id, kAudioProcessPropertyDevices, entry.out_devices,
+                       kAudioObjectPropertyScopeOutput);
+    }
+
+    void syncProcessListeners() {
+        const AudioObjectID self = translateOwnProcess();
+        const auto current = getObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList);
+
+        // Detach listeners from process objects that disappeared or are our own process.
+        auto it = observed_processes.begin();
+        while (it != observed_processes.end()) {
+            const bool keep = it->object_id != self &&
+                              std::find(current.begin(), current.end(), it->object_id) != current.end();
+            if (!keep) {
+                detachObservedProcess(*it);
+                it = observed_processes.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // Attach listeners to newly discovered audio processes.
+        const auto token = live;
+        dispatch_block_t on_change = ^{
+            if (token->engine) {
+                @autoreleasepool {
+                    token->engine->processActivityChanged();
+                }
+            }
+        };
+        for (AudioObjectID process : current) {
+            if (process == self || process == kAudioObjectUnknown) continue;
+            const bool already = std::any_of(observed_processes.begin(), observed_processes.end(),
+                                             [process](const ObservedProcess& e) { return e.object_id == process; });
+            if (already) continue;
+
+            ObservedProcess entry{};
+            entry.object_id = process;
+            installListener(process, kAudioProcessPropertyIsRunningInput, entry.in_running, on_change);
+            installListener(process, kAudioProcessPropertyIsRunningOutput, entry.out_running, on_change);
+            installListener(process, kAudioProcessPropertyDevices, entry.in_devices, on_change,
+                            kAudioObjectPropertyScopeInput);
+            installListener(process, kAudioProcessPropertyDevices, entry.out_devices, on_change,
+                            kAudioObjectPropertyScopeOutput);
+            observed_processes.push_back(std::move(entry));
+        }
+    }
+
+    void removeProcessListeners() {
+        for (ObservedProcess& entry : observed_processes) {
+            detachObservedProcess(entry);
+        }
+        observed_processes.clear();
     }
 
     void addRateListener(AudioObjectID device) {
@@ -1422,6 +1737,7 @@ struct EqEngine {
         os_log_info(engineLog(), "Engine starting: requested_buffer=%{public}u", target_frames);
         startOverloadSource();
         addSystemListeners();
+        syncProcessListeners();
         addPowerObservers();
         startWatchdog();
         buildAndPublish(false, "Initial start");
@@ -1435,14 +1751,20 @@ struct EqEngine {
         ++rate_generation;
         ++overload_generation;
         ++alive_generation;
+        ++voice_generation;
+        voice_enter_pending = false;
         overload_pending = false;
         eq_overload_backoff_reset(&overload_backoff);
         eq_overload_burst_reset(&overload_burst);
+        eq_voice_exclusion_reset(&voice_exclusion);
+        voice_exclusion_target = kAudioObjectUnknown;
+        clearExcludedVoiceMetrics();
         last_teardown_ms = 0;
         notified_uid = nil;
         backoff = {};
         stopWatchdog();
         removePowerObservers();
+        removeProcessListeners();
         removeSystemListeners();
         teardownAudio();
         stopOverloadSource();
@@ -1822,6 +2144,208 @@ EqSilentTapAction eq_silent_tap_evaluate(
         return EQ_SILENT_ACTION_WARN_PERMISSION;
     }
     return EQ_SILENT_ACTION_NONE;
+}
+
+bool eq_process_is_duplex_voice_candidate(const EqProcessAudioActivity* activity) {
+    if (!activity) return false;
+    return !activity->is_self && activity->process_object_id != 0 && activity->running_input &&
+           activity->running_output && activity->has_input_device && activity->outputs_to_target;
+}
+
+void eq_voice_exclusion_reset(EqVoiceExclusionPolicy* state) {
+    if (!state) return;
+    std::memset(state, 0, sizeof(*state));
+}
+
+namespace {
+
+bool containsUInt32(const uint32_t* items, size_t count, uint32_t value) {
+    if (!items || count == 0) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i] == value) return true;
+    }
+    return false;
+}
+
+void sortUniqueBounded(const uint32_t* src, size_t src_count, uint32_t* dst, uint32_t& dst_count, uint32_t cap) {
+    dst_count = 0;
+    if (!src || src_count == 0 || !dst || cap == 0) return;
+    std::vector<uint32_t> tmp;
+    tmp.reserve(src_count);
+    for (size_t i = 0; i < src_count; ++i) {
+        if (src[i] != 0) tmp.push_back(src[i]);
+    }
+    std::sort(tmp.begin(), tmp.end());
+    tmp.erase(std::unique(tmp.begin(), tmp.end()), tmp.end());
+    const size_t n = std::min<size_t>(tmp.size(), cap);
+    for (size_t i = 0; i < n; ++i) dst[i] = tmp[i];
+    dst_count = static_cast<uint32_t>(n);
+}
+
+}  // namespace
+
+void eq_voice_exclusion_mark_applied(
+    EqVoiceExclusionPolicy* state,
+    const uint32_t* applied_ids,
+    size_t applied_count
+) {
+    if (!state) return;
+
+    uint32_t normalized[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+    uint32_t normalized_count = 0;
+    sortUniqueBounded(applied_ids, applied_count, normalized, normalized_count, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+
+    EqVoiceExclusionEntry next_entries[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+    uint32_t next_count = 0;
+    const uint32_t existing_count = std::min<uint32_t>(state->count, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+
+    for (uint32_t i = 0; i < normalized_count; ++i) {
+        const uint32_t id = normalized[i];
+        EqVoiceExclusionEntry entry{};
+        entry.process_object_id = id;
+        entry.active_now = true;
+        entry.inactive_since_ms = 0;
+        for (uint32_t j = 0; j < existing_count; ++j) {
+            if (state->entries[j].process_object_id == id) {
+                entry = state->entries[j];
+                break;
+            }
+        }
+        next_entries[next_count++] = entry;
+    }
+
+    std::memset(state, 0, sizeof(*state));
+    state->count = next_count;
+    state->applied_count = normalized_count;
+    for (uint32_t i = 0; i < next_count; ++i) state->entries[i] = next_entries[i];
+    for (uint32_t i = 0; i < normalized_count; ++i) state->applied_ids[i] = normalized[i];
+}
+
+EqVoiceExclusionAction eq_voice_exclusion_evaluate(
+    EqVoiceExclusionPolicy* state,
+    const uint32_t* observed_ids,
+    size_t observed_count,
+    int64_t now_ms,
+    int64_t* out_next_check_ms
+) {
+    if (out_next_check_ms) *out_next_check_ms = 0;
+    if (!state) return EQ_VOICE_EXCLUSION_NO_CHANGE;
+
+    uint32_t observed[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+    uint32_t norm_obs_count = 0;
+    sortUniqueBounded(observed_ids, observed_count, observed, norm_obs_count, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+
+    const uint32_t applied_count = std::min<uint32_t>(state->applied_count, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+    const uint32_t existing_count = std::min<uint32_t>(state->count, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+
+    EqVoiceExclusionEntry next[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+    uint32_t next_count = 0;
+    bool has_inactive_hold = false;
+    int64_t min_remaining_ms = EQ_VOICE_CALL_EXIT_HOLD_MS;
+
+    // 1. Update existing entries: refresh active ones, keep applied ones in exit-hold until expired,
+    //    and drop non-applied transient entries immediately if they stopped.
+    for (uint32_t i = 0; i < existing_count; ++i) {
+        EqVoiceExclusionEntry entry = state->entries[i];
+        if (entry.process_object_id == 0) continue;
+
+        if (containsUInt32(observed, norm_obs_count, entry.process_object_id)) {
+            entry.active_now = true;
+            entry.inactive_since_ms = 0;
+            if (next_count < EQ_MAX_EXCLUDED_VOICE_PROCESSES) next[next_count++] = entry;
+            continue;
+        }
+
+        const bool was_applied = containsUInt32(state->applied_ids, applied_count, entry.process_object_id);
+        if (!was_applied) {
+            continue;
+        }
+
+        if (entry.active_now) {
+            entry.active_now = false;
+            entry.inactive_since_ms = now_ms;
+        }
+
+        const int64_t elapsed = now_ms >= entry.inactive_since_ms ? (now_ms - entry.inactive_since_ms) : 0;
+        if (elapsed >= EQ_VOICE_CALL_EXIT_HOLD_MS) {
+            continue;
+        }
+
+        const int64_t remaining = EQ_VOICE_CALL_EXIT_HOLD_MS - elapsed;
+        if (!has_inactive_hold || remaining < min_remaining_ms) {
+            min_remaining_ms = remaining;
+        }
+        has_inactive_hold = true;
+        if (next_count < EQ_MAX_EXCLUDED_VOICE_PROCESSES) next[next_count++] = entry;
+    }
+
+    // 2. Add newly observed duplex voice processes.
+    for (uint32_t i = 0; i < norm_obs_count; ++i) {
+        const uint32_t id = observed[i];
+        bool found = false;
+        for (uint32_t j = 0; j < next_count; ++j) {
+            if (next[j].process_object_id == id) {
+                found = true;
+                break;
+            }
+        }
+        if (!found && next_count < EQ_MAX_EXCLUDED_VOICE_PROCESSES) {
+            next[next_count++] = {.process_object_id = id, .active_now = true, .inactive_since_ms = 0};
+        }
+    }
+
+    // Keep entries deterministically sorted by process_object_id.
+    std::sort(next, next + next_count, [](const EqVoiceExclusionEntry& a, const EqVoiceExclusionEntry& b) {
+        return a.process_object_id < b.process_object_id;
+    });
+
+    state->count = next_count;
+    for (uint32_t i = 0; i < next_count; ++i) state->entries[i] = next[i];
+    for (uint32_t i = next_count; i < EQ_MAX_EXCLUDED_VOICE_PROCESSES; ++i) state->entries[i] = {};
+
+    // Compare desired set against currently applied set.
+    bool has_addition = false;
+    bool has_removal = false;
+    for (uint32_t i = 0; i < next_count; ++i) {
+        if (!containsUInt32(state->applied_ids, applied_count, next[i].process_object_id)) {
+            has_addition = true;
+        }
+    }
+    for (uint32_t i = 0; i < applied_count; ++i) {
+        bool still_desired = false;
+        for (uint32_t j = 0; j < next_count; ++j) {
+            if (next[j].process_object_id == state->applied_ids[i]) {
+                still_desired = true;
+                break;
+            }
+        }
+        if (!still_desired) {
+            has_removal = true;
+        }
+    }
+
+    if (has_addition) return EQ_VOICE_EXCLUSION_ENTER;
+    if (has_removal) return EQ_VOICE_EXCLUSION_EXIT;
+    if (has_inactive_hold) {
+        if (out_next_check_ms) *out_next_check_ms = min_remaining_ms;
+        return EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD;
+    }
+    return EQ_VOICE_EXCLUSION_NO_CHANGE;
+}
+
+size_t eq_voice_exclusion_desired_ids(
+    const EqVoiceExclusionPolicy* state,
+    uint32_t* out_ids,
+    size_t max_ids
+) {
+    if (!state) return 0;
+    const uint32_t count = std::min<uint32_t>(state->count, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+    if (!out_ids) return count;
+    const size_t n = std::min<size_t>(count, max_ids);
+    for (size_t i = 0; i < n; ++i) {
+        out_ids[i] = state->entries[i].process_object_id;
+    }
+    return n;
 }
 
 }  // extern "C"

@@ -20,6 +20,7 @@ public enum EngineEventKind: String, Codable, Equatable, Sendable {
     case sleep
     case wake
     case error
+    case voiceExclusionChanged = "voice_exclusion_changed"
 
     public init(_ cKind: EqEngineEventKind) {
         switch cKind {
@@ -37,6 +38,7 @@ public enum EngineEventKind: String, Codable, Equatable, Sendable {
         case EQ_EVENT_SERVICE_RESTARTED: self = .serviceRestarted
         case EQ_EVENT_SLEEP: self = .sleep
         case EQ_EVENT_WAKE: self = .wake
+        case EQ_EVENT_VOICE_EXCLUSION_CHANGED: self = .voiceExclusionChanged
         default: self = .error
         }
     }
@@ -138,6 +140,22 @@ public struct DiagnosticStateSnapshot: Codable, Equatable, Sendable {
         public let inputPeakDb: Float
         public let outputPeakDb: Float
         public let clippingPrevented: Bool
+        public let excludedVoiceProcessCount: UInt32
+        public let excludedVoiceProcesses: String
+
+        enum CodingKeys: String, CodingKey {
+            case callbacks
+            case nonzeroCallbacks
+            case overloadCount
+            case recoveryCount
+            case silentRecoveryCount
+            case signalActive
+            case inputPeakDb
+            case outputPeakDb
+            case clippingPrevented
+            case excludedVoiceProcessCount
+            case excludedVoiceProcesses
+        }
 
         public init(
             callbacks: UInt64,
@@ -148,7 +166,9 @@ public struct DiagnosticStateSnapshot: Codable, Equatable, Sendable {
             signalActive: Bool,
             inputPeakDb: Float,
             outputPeakDb: Float,
-            clippingPrevented: Bool
+            clippingPrevented: Bool,
+            excludedVoiceProcessCount: UInt32 = 0,
+            excludedVoiceProcesses: String = ""
         ) {
             self.callbacks = callbacks
             self.nonzeroCallbacks = nonzeroCallbacks
@@ -159,6 +179,25 @@ public struct DiagnosticStateSnapshot: Codable, Equatable, Sendable {
             self.inputPeakDb = inputPeakDb.isFinite ? inputPeakDb : EngineTelemetry.silenceDb
             self.outputPeakDb = outputPeakDb.isFinite ? outputPeakDb : EngineTelemetry.silenceDb
             self.clippingPrevented = clippingPrevented
+            self.excludedVoiceProcessCount = excludedVoiceProcessCount
+            self.excludedVoiceProcesses = excludedVoiceProcesses
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            callbacks = try c.decode(UInt64.self, forKey: .callbacks)
+            nonzeroCallbacks = try c.decode(UInt64.self, forKey: .nonzeroCallbacks)
+            overloadCount = try c.decode(UInt64.self, forKey: .overloadCount)
+            recoveryCount = try c.decode(UInt64.self, forKey: .recoveryCount)
+            silentRecoveryCount = try c.decode(UInt64.self, forKey: .silentRecoveryCount)
+            signalActive = try c.decode(Bool.self, forKey: .signalActive)
+            let inDb = try c.decode(Float.self, forKey: .inputPeakDb)
+            let outDb = try c.decode(Float.self, forKey: .outputPeakDb)
+            inputPeakDb = inDb.isFinite ? inDb : EngineTelemetry.silenceDb
+            outputPeakDb = outDb.isFinite ? outDb : EngineTelemetry.silenceDb
+            clippingPrevented = try c.decode(Bool.self, forKey: .clippingPrevented)
+            excludedVoiceProcessCount = try c.decodeIfPresent(UInt32.self, forKey: .excludedVoiceProcessCount) ?? 0
+            excludedVoiceProcesses = try c.decodeIfPresent(String.self, forKey: .excludedVoiceProcesses) ?? ""
         }
     }
 

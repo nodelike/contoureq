@@ -48,7 +48,9 @@ struct AudioProcessEntry: Encodable {
     let bundleID: String
     let runningOutput: Bool
     let runningInput: Bool
+    let inputDeviceIDs: [UInt32]
     let outputDeviceIDs: [UInt32]
+    let isDuplexVoiceCandidate: Bool
 }
 
 struct CoreAudioTopology: Encodable {
@@ -301,20 +303,33 @@ enum DiagnosticRunner {
 
         let processIDs = getObjectList(system, kAudioHardwarePropertyProcessObjectList)
         var processes: [AudioProcessEntry] = []
+        let targetID = defaultOut?.deviceID ?? kAudioObjectUnknown
         for proc in processIDs {
             let pid: pid_t = getProp(proc, kAudioProcessPropertyPID) ?? -1
             let bundleID = getPropString(proc, kAudioProcessPropertyBundleID) ?? ""
             let runOut: UInt32 = getProp(proc, kAudioProcessPropertyIsRunningOutput) ?? 0
             let runIn: UInt32 = getProp(proc, kAudioProcessPropertyIsRunningInput) ?? 0
-            let devices = getObjectList(proc, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput)
-            if runOut != 0 || runIn != 0 || !devices.isEmpty {
+            let inDevices = getObjectList(proc, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput)
+            let outDevices = getObjectList(proc, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput)
+            var activity = EqProcessAudioActivity(
+                process_object_id: proc,
+                is_self: bundleID == "com.nodelike.contoureq",
+                running_input: runIn != 0,
+                running_output: runOut != 0,
+                has_input_device: !inDevices.isEmpty,
+                outputs_to_target: targetID != kAudioObjectUnknown && outDevices.contains(targetID)
+            )
+            let isDuplexCandidate = eq_process_is_duplex_voice_candidate(&activity)
+            if runOut != 0 || runIn != 0 || !outDevices.isEmpty || !inDevices.isEmpty {
                 processes.append(
                     AudioProcessEntry(
                         pid: pid,
                         bundleID: bundleID.isEmpty ? "(pid:\(pid))" : bundleID,
                         runningOutput: runOut != 0,
                         runningInput: runIn != 0,
-                        outputDeviceIDs: devices
+                        inputDeviceIDs: inDevices,
+                        outputDeviceIDs: outDevices,
+                        isDuplexVoiceCandidate: isDuplexCandidate
                     )
                 )
             }
@@ -337,6 +352,7 @@ enum DiagnosticRunner {
             + "eventMessage CONTAINS[c] \"overload\" OR "
             + "eventMessage CONTAINS \"RTAID\" OR "
             + "eventMessage CONTAINS \"HALS_MultiTap\" OR "
+            + "eventMessage CONTAINS \"_DuckClientVolumeScalar\" OR "
             + "eventMessage CONTAINS \"Deadline is prior to Start time\" OR "
             + "eventMessage CONTAINS \"BTAudio\""
             + "))"
@@ -518,10 +534,23 @@ enum DiagnosticRunner {
                 break
             }
 
+            if state.health.excludedVoiceProcessCount > 0 {
+                let bypassed = state.health.excludedVoiceProcesses.isEmpty
+                    ? "\(state.health.excludedVoiceProcessCount) process(es)"
+                    : state.health.excludedVoiceProcesses
+                add(
+                    "info",
+                    "voice_call_bypass_active",
+                    "Active duplex voice/VPIO call bypassed directly to hardware to preserve volume and AEC: \(bypassed)."
+                )
+            }
+
             if state.status == "running", let defaultOut = topology.defaultOutput {
                 let contourPids = Set(process.runningProcesses.map(\.pid) + [state.pid])
                 let activeOthers = topology.activeProcesses.filter { proc in
-                    proc.runningOutput
+                    let bypassedVoice = state.health.excludedVoiceProcessCount > 0 && proc.isDuplexVoiceCandidate
+                    return proc.runningOutput
+                        && !bypassedVoice
                         && !contourPids.contains(proc.pid)
                         && proc.bundleID != "com.nodelike.contoureq"
                         && (proc.outputDeviceIDs.isEmpty || proc.outputDeviceIDs.contains(defaultOut.deviceID))
@@ -659,7 +688,9 @@ enum DiagnosticRunner {
             lines.append(
                 "  Health: cb=\(state.health.callbacks) nonzero=\(state.health.nonzeroCallbacks) "
                 + "overloads=\(state.health.overloadCount) recoveries=\(state.health.recoveryCount) "
-                + "silentRecoveries=\(state.health.silentRecoveryCount)"
+                + "silentRecoveries=\(state.health.silentRecoveryCount) "
+                + "excludedVoice=\(state.health.excludedVoiceProcessCount)"
+                + (state.health.excludedVoiceProcesses.isEmpty ? "" : " (\(state.health.excludedVoiceProcesses))")
             )
             lines.append(
                 String(
@@ -696,10 +727,12 @@ enum DiagnosticRunner {
         } else {
             lines.append("  Active audio processes (\(report.coreAudio.activeProcesses.count)):")
             for proc in report.coreAudio.activeProcesses {
-                let devices = proc.outputDeviceIDs.map(String.init).joined(separator: ",")
+                let inDevices = proc.inputDeviceIDs.map(String.init).joined(separator: ",")
+                let outDevices = proc.outputDeviceIDs.map(String.init).joined(separator: ",")
                 lines.append(
                     "    pid=\(proc.pid) \(proc.bundleID) runOut=\(proc.runningOutput ? 1 : 0) "
-                    + "runIn=\(proc.runningInput ? 1 : 0) outDevices=[\(devices)]"
+                    + "runIn=\(proc.runningInput ? 1 : 0) inDevices=[\(inDevices)] outDevices=[\(outDevices)]"
+                    + (proc.isDuplexVoiceCandidate ? " [duplex-voice]" : "")
                 )
             }
         }

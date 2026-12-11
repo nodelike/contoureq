@@ -511,7 +511,9 @@ public final class AudioController: ObservableObject {
                 signalActive: metrics.signal_active,
                 inputPeakDb: metrics.input_peak_dbfs,
                 outputPeakDb: metrics.output_peak_dbfs,
-                clippingPrevented: metrics.clipping_prevented
+                clippingPrevented: metrics.clipping_prevented,
+                excludedVoiceProcessCount: metrics.excluded_voice_process_count,
+                excludedVoiceProcesses: string(fromCCharArray: metrics.excluded_voice_processes)
             ),
             profile: .init(
                 id: activeProfile.id,

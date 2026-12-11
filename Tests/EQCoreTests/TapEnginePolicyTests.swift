@@ -372,4 +372,223 @@ final class TapEnginePolicyTests: XCTestCase {
         }
         XCTAssertFalse(policy.permission_warned)
     }
+
+    // MARK: - Duplex voice / VPIO call process detection & exclusion hysteresis
+
+    private func desiredVoiceIDs(_ policy: EqVoiceExclusionPolicy) -> [UInt32] {
+        var copy = policy
+        var buf = [UInt32](repeating: 0, count: Int(EQ_MAX_EXCLUDED_VOICE_PROCESSES))
+        let count = eq_voice_exclusion_desired_ids(&copy, &buf, buf.count)
+        return Array(buf.prefix(count))
+    }
+
+    func testDuplexVoiceCandidateClassifier() {
+        // Active VoIP/VPIO call (WhatsApp, FaceTime, Zoom, Teams, Discord, WebRTC browser):
+        // running input + output, real mic input device, outputting to target device.
+        var call = EqProcessAudioActivity(
+            process_object_id: 56_800,
+            is_self: false,
+            running_input: true,
+            running_output: true,
+            has_input_device: true,
+            outputs_to_target: true
+        )
+        XCTAssertTrue(eq_process_is_duplex_voice_candidate(&call))
+
+        // Own process is never classified as an external voice call.
+        var own = call
+        own.is_self = true
+        XCTAssertFalse(eq_process_is_duplex_voice_candidate(&own))
+
+        // Another Process Tap client reports running_input=1 & running_output=1,
+        // but has NO real hardware input device (inDevs == []). Must NOT match.
+        var otherTap = call
+        otherTap.has_input_device = false
+        XCTAssertFalse(eq_process_is_duplex_voice_candidate(&otherTap))
+
+        // Normal playback (Spotify, YouTube, WhatsApp voice note): running_input=0.
+        var playbackOnly = call
+        playbackOnly.running_input = false
+        XCTAssertFalse(eq_process_is_duplex_voice_candidate(&playbackOnly))
+
+        // Recording-only app (Voice Memos, OBS without monitoring): running_output=0.
+        var captureOnly = call
+        captureOnly.running_output = false
+        XCTAssertFalse(eq_process_is_duplex_voice_candidate(&captureOnly))
+
+        // Duplex call routed to a different output device does not need exclusion on this target.
+        var otherDevice = call
+        otherDevice.outputs_to_target = false
+        XCTAssertFalse(eq_process_is_duplex_voice_candidate(&otherDevice))
+
+        // Unknown/zero process object ID is rejected safely.
+        var zeroId = call
+        zeroId.process_object_id = 0
+        XCTAssertFalse(eq_process_is_duplex_voice_candidate(&zeroId))
+    }
+
+    func testVoiceExclusionLifecycleEnterFlickerHoldAndExit() {
+        XCTAssertEqual(EQ_VOICE_CALL_ENTER_DEBOUNCE_MS, 150)
+        XCTAssertEqual(EQ_VOICE_CALL_EXIT_HOLD_MS, 1500)
+
+        var policy = EqVoiceExclusionPolicy()
+        eq_voice_exclusion_reset(&policy)
+        var nextCheckMs: Int64 = 0
+
+        // Idle: no change.
+        XCTAssertEqual(eq_voice_exclusion_evaluate(&policy, nil, 0, 1_000, &nextCheckMs), EQ_VOICE_EXCLUSION_NO_CHANGE)
+        XCTAssertEqual(nextCheckMs, 0)
+
+        // Call starts (WhatsApp = 56800) -> immediate ENTER action.
+        var whatsapp: [UInt32] = [56_800]
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, &whatsapp, whatsapp.count, 2_000, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_ENTER
+        )
+        XCTAssertEqual(desiredVoiceIDs(policy), [56_800])
+
+        // Engine rebuilds tap excluding WhatsApp and marks it applied.
+        eq_voice_exclusion_mark_applied(&policy, &whatsapp, whatsapp.count)
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, &whatsapp, whatsapp.count, 2_300, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_NO_CHANGE
+        )
+
+        // VPIO start/stop flicker (60 ms gap, matching live coreaudiod incident logs):
+        // stays in WAIT_EXIT_HOLD and resumes cleanly with zero rebuilds.
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 3_000, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD
+        )
+        XCTAssertEqual(nextCheckMs, Int64(EQ_VOICE_CALL_EXIT_HOLD_MS))
+        XCTAssertEqual(desiredVoiceIDs(policy), [56_800])
+
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 3_060, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD
+        )
+        XCTAssertEqual(nextCheckMs, Int64(EQ_VOICE_CALL_EXIT_HOLD_MS) - 60)
+
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, &whatsapp, whatsapp.count, 3_100, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_NO_CHANGE
+        )
+        XCTAssertEqual(nextCheckMs, 0)
+
+        // Call ends cleanly at t=10_000: holds until t=11_500, then emits EXIT.
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 10_000, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD
+        )
+        XCTAssertEqual(nextCheckMs, 1_500)
+
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 11_499, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD
+        )
+        XCTAssertEqual(nextCheckMs, 1)
+
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 11_500, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_EXIT
+        )
+        XCTAssertEqual(desiredVoiceIDs(policy), [])
+
+        // Engine rebuilds back to full system tap and marks empty applied.
+        eq_voice_exclusion_mark_applied(&policy, nil, 0)
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 11_800, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_NO_CHANGE
+        )
+    }
+
+    func testTransientNonAppliedVoiceBlipDoesNotEnterExitHold() {
+        var policy = EqVoiceExclusionPolicy()
+        eq_voice_exclusion_reset(&policy)
+        var nextCheckMs: Int64 = 0
+
+        // Brief duplex blip observed, enter debounce armed, never applied yet.
+        var blip: [UInt32] = [777]
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, &blip, blip.count, 1_000, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_ENTER
+        )
+        XCTAssertEqual(desiredVoiceIDs(policy), [777])
+
+        // Blip ends before enter debounce fires -> dropped immediately, no rebuild, no exit hold.
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 1_080, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_NO_CHANGE
+        )
+        XCTAssertEqual(desiredVoiceIDs(policy), [])
+    }
+
+    func testMultipleSimultaneousVoiceCallsAndPreservedExitHold() {
+        var policy = EqVoiceExclusionPolicy()
+        eq_voice_exclusion_reset(&policy)
+        var nextCheckMs: Int64 = 0
+
+        // Call 1 (WhatsApp = 200) active and applied.
+        var call1: [UInt32] = [200]
+        eq_voice_exclusion_mark_applied(&policy, &call1, call1.count)
+
+        // Call 1 goes inactive at t=5_000 (enters exit-hold), while Call 2 (Zoom = 100) starts at t=5_200.
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 5_000, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD
+        )
+        var call2: [UInt32] = [100]
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, &call2, call2.count, 5_200, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_ENTER
+        )
+        // Sorted deterministically: [100, 200] (200 still in exit-hold until t=6_500).
+        XCTAssertEqual(desiredVoiceIDs(policy), [100, 200])
+
+        // Engine rebuilds applying [100, 200]; mark_applied preserves 200's inactive_since_ms (5_000).
+        var both: [UInt32] = [200, 100, 100, 0]
+        eq_voice_exclusion_mark_applied(&policy, &both, both.count)
+
+        // At t=6_000, 200 still has 500 ms remaining in hold.
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, &call2, call2.count, 6_000, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD
+        )
+        XCTAssertEqual(nextCheckMs, 500)
+
+        // At t=6_500, 200 expires -> EXIT rebuilding to [100] only.
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, &call2, call2.count, 6_500, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_EXIT
+        )
+        XCTAssertEqual(desiredVoiceIDs(policy), [100])
+
+        // Non-monotonic timestamp while in hold never underflows or prematurely exits.
+        eq_voice_exclusion_mark_applied(&policy, &call2, call2.count)
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 7_000, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD
+        )
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, nil, 0, 6_500, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD
+        )
+        XCTAssertEqual(nextCheckMs, Int64(EQ_VOICE_CALL_EXIT_HOLD_MS))
+    }
+
+    func testVoiceExclusionCapsAtMaxExcludedProcesses() {
+        var policy = EqVoiceExclusionPolicy()
+        eq_voice_exclusion_reset(&policy)
+        var many = (1...UInt32(EQ_MAX_EXCLUDED_VOICE_PROCESSES + 8)).map { $0 }
+        var nextCheckMs: Int64 = 0
+
+        XCTAssertEqual(
+            eq_voice_exclusion_evaluate(&policy, &many, many.count, 1_000, &nextCheckMs),
+            EQ_VOICE_EXCLUSION_ENTER
+        )
+        let desired = desiredVoiceIDs(policy)
+        XCTAssertEqual(desired.count, Int(EQ_MAX_EXCLUDED_VOICE_PROCESSES))
+        XCTAssertEqual(desired.first, 1)
+        XCTAssertEqual(desired.last, UInt32(EQ_MAX_EXCLUDED_VOICE_PROCESSES))
+    }
 }
