@@ -271,6 +271,7 @@ std::vector<uint32_t> collectDuplexVoiceProcesses(AudioObjectID device, AudioObj
 
         const auto outputs = getObjectList(process, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput);
         activity.outputs_to_target = std::find(outputs.begin(), outputs.end(), device) != outputs.end();
+        activity.target_in_input_scope = std::find(inputs.begin(), inputs.end(), device) != inputs.end();
 
         if (eq_process_is_duplex_voice_candidate(&activity)) {
             candidates.push_back(activity.process_object_id);
@@ -305,6 +306,7 @@ struct IOContext {
     std::atomic<uint64_t> callbacks{0};
     std::atomic<uint64_t> nonzero_callbacks{0};
     std::atomic<uint64_t> last_signal_callback{0};
+    std::atomic<uint64_t> abrupt_zero_dropouts{0};
     uint32_t tap_buffer = 0;  // index of the first tap AudioBuffer in inInputData
     float scratch_in_l[kScratchFrames];
     float scratch_in_r[kScratchFrames];
@@ -346,13 +348,6 @@ Channel channelInList(const AudioBufferList* list, uint32_t first, uint32_t inde
     return {};
 }
 
-bool hasSignal(const Channel& ch, uint32_t frames) noexcept [[clang::nonblocking]] {
-    for (uint32_t i = 0; i < frames; ++i) {
-        if (ch.data[i * ch.stride] != 0.0f) return true;
-    }
-    return false;
-}
-
 OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* input, const AudioTimeStamp*,
                 AudioBufferList* output, const AudioTimeStamp*, void* client) noexcept [[clang::nonblocking]] {
     auto* context = static_cast<IOContext*>(client);
@@ -381,8 +376,8 @@ OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* inp
     if (out_r.data && out_r.frames < frames) frames = out_r.frames;
     if (frames == 0) return noErr;
 
-    bool callback_has_signal =
-        hasSignal(in_l, frames) || (in_r.data != in_l.data && hasSignal(in_r, frames));
+    float in_peak_abs = 0.0f;
+    uint32_t abrupt_zero_dropouts = 0;
 
     const bool in_interleaved = in_l.stride == 2 && in_r.data == in_l.data + 1;
     const bool out_interleaved = out_l.stride == 2 && out_r.data == out_l.data + 1;
@@ -390,9 +385,14 @@ OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* inp
     const bool out_planar = out_r.data && out_l.stride == 1 && out_r.stride == 1;
 
     if (in_interleaved && out_interleaved) {
-        context->dsp->processInterleaved(in_l.data, out_l.data, frames);
+        const EqDspBlockStats stats = context->dsp->processInterleaved(in_l.data, out_l.data, frames);
+        in_peak_abs = stats.input_peak;
+        abrupt_zero_dropouts = stats.abrupt_zero_dropouts;
     } else if (in_planar && out_planar) {
-        context->dsp->processPlanar(in_l.data, in_r.data, out_l.data, out_r.data, frames);
+        const EqDspBlockStats stats =
+            context->dsp->processPlanar(in_l.data, in_r.data, out_l.data, out_r.data, frames);
+        in_peak_abs = stats.input_peak;
+        abrupt_zero_dropouts = stats.abrupt_zero_dropouts;
     } else {
         // Mixed layouts, multichannel interleaved output, or a mono device.
         for (uint32_t done = 0; done < frames;) {
@@ -402,8 +402,10 @@ OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* inp
                 context->scratch_in_l[i] = in_l.data[(done + i) * in_l.stride];
                 context->scratch_in_r[i] = in_r.data[(done + i) * in_r.stride];
             }
-            context->dsp->processPlanar(context->scratch_in_l, context->scratch_in_r, context->scratch_out_l,
-                                        context->scratch_out_r, chunk);
+            const EqDspBlockStats stats = context->dsp->processPlanar(
+                context->scratch_in_l, context->scratch_in_r, context->scratch_out_l, context->scratch_out_r, chunk);
+            in_peak_abs = __builtin_fmaxf(in_peak_abs, stats.input_peak);
+            abrupt_zero_dropouts += stats.abrupt_zero_dropouts;
             for (uint32_t i = 0; i < chunk; ++i) {
                 if (out_r.data) {
                     out_l.data[(done + i) * out_l.stride] = context->scratch_out_l[i];
@@ -428,16 +430,19 @@ OSStatus ioProc(AudioObjectID, const AudioTimeStamp*, const AudioBufferList* inp
         if (dst.frames < copy_frames) copy_frames = dst.frames;
         if (copy_frames == 0) continue;
 
-        if (!callback_has_signal && hasSignal(src, copy_frames)) {
-            callback_has_signal = true;
-        }
         for (uint32_t i = 0; i < copy_frames; ++i) {
             const float sample = src.data[i * src.stride];
-            dst.data[i * dst.stride] = __builtin_isfinite(sample) ? sample : 0.0f;
+            const float clean = __builtin_isfinite(sample) ? sample : 0.0f;
+            dst.data[i * dst.stride] = clean;
+            in_peak_abs = __builtin_fmaxf(in_peak_abs, __builtin_fabsf(clean));
         }
     }
 
-    if (callback_has_signal) {
+    if (abrupt_zero_dropouts > 0) {
+        context->abrupt_zero_dropouts.fetch_add(abrupt_zero_dropouts, std::memory_order_relaxed);
+    }
+
+    if (in_peak_abs > 0.0f) {
         context->nonzero_callbacks.fetch_add(1, std::memory_order_relaxed);
         context->last_signal_callback.store(cb, std::memory_order_relaxed);
     }
@@ -551,21 +556,31 @@ struct EqEngine {
     uint64_t device_generation = 0;
     uint64_t rate_generation = 0;
     uint64_t overload_generation = 0;
+    uint64_t overload_watch_generation = 0;
     uint64_t alive_generation = 0;
     uint64_t voice_generation = 0;
     bool voice_enter_pending = false;
     AudioObjectID voice_exclusion_target = kAudioObjectUnknown;
     EqVoiceExclusionPolicy voice_exclusion{};
+    // The description the live tap was created with, kept so exclusion changes can be written
+    // back through kAudioTapPropertyDescription without tearing the tap down.
+    CATapDescription* tap_description = nil;
+    AudioObjectID tap_self = kAudioObjectUnknown;
+    bool tap_in_place_rejected = false;
     bool overload_pending = false;
+    EqOverloadPolicy overload_policy{};
     EqOverloadBackoff overload_backoff{};
     EqOverloadBurst overload_burst{};
     EqSilentTapPolicy silent_policy{};
+    EqTapDesyncPolicy desync_policy{};
+    EqOverloadWatchPolicy overload_watch{};
     int64_t last_teardown_ms = 0;
     std::atomic<uint64_t> session_start_nonzero_atomic{0};
 
     struct Health {
         uint64_t callbacks = 0;
         uint64_t session_start_nonzero = 0;
+        uint64_t session_start_dropouts = 0;
         int stalled_ticks = 0;
     } health;
 
@@ -754,32 +769,9 @@ struct EqEngine {
             voice_exclusion_target = output;
         }
 
-        const auto live_processes =
-            getObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList);
-        std::vector<uint32_t> applied_voice = collectDuplexVoiceProcesses(output, self);
-        uint32_t desired_buf[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
-        const size_t desired_count =
-            eq_voice_exclusion_desired_ids(&voice_exclusion, desired_buf, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
-        for (size_t i = 0; i < desired_count; ++i) {
-            const AudioObjectID id = static_cast<AudioObjectID>(desired_buf[i]);
-            if (id == self || id == kAudioObjectUnknown) continue;
-            if (std::find(live_processes.begin(), live_processes.end(), id) != live_processes.end()) {
-                applied_voice.push_back(desired_buf[i]);
-            }
-        }
-        std::sort(applied_voice.begin(), applied_voice.end());
-        applied_voice.erase(std::unique(applied_voice.begin(), applied_voice.end()), applied_voice.end());
-        if (applied_voice.size() > EQ_MAX_EXCLUDED_VOICE_PROCESSES) {
-            applied_voice.resize(EQ_MAX_EXCLUDED_VOICE_PROCESSES);
-        }
+        const std::vector<uint32_t> applied_voice = composeAppliedVoice(output, self);
 
-        NSMutableArray<NSNumber*>* excluded = [NSMutableArray arrayWithCapacity:1 + applied_voice.size()];
-        [excluded addObject:@(self)];
-        for (uint32_t voice_id : applied_voice) {
-            [excluded addObject:@(voice_id)];
-        }
-
-        CATapDescription* description = [[CATapDescription alloc] initExcludingProcesses:excluded
+        CATapDescription* description = [[CATapDescription alloc] initExcludingProcesses:tapExclusionList(self, applied_voice)
                                                                            andDeviceUID:output_uid
                                                                              withStream:0];
         description.name = @"ContourEQ Process Tap";
@@ -791,6 +783,9 @@ struct EqEngine {
             tap = kAudioObjectUnknown;
             return osFailure("Creating the process tap", status);
         }
+        tap_description = description;
+        tap_self = self;
+        tap_in_place_rejected = false;
 
         NSDictionary* composition = @{
             @(kAudioAggregateDeviceUIDKey) : [kAggregateUIDPrefix stringByAppendingString:NSUUID.UUID.UUIDString],
@@ -859,6 +854,7 @@ struct EqEngine {
         io.tap_buffer = hardware_input_buffers;
         const uint64_t session_start_cb = io.callbacks.load(std::memory_order_relaxed);
         const uint64_t session_start_nz = io.nonzero_callbacks.load(std::memory_order_relaxed);
+        const uint64_t session_start_dropouts = io.abrupt_zero_dropouts.load(std::memory_order_relaxed);
         session_start_nonzero_atomic.store(session_start_nz, std::memory_order_relaxed);
 
         status = AudioDeviceCreateIOProcID(aggregate, ioProc, &io, &proc);
@@ -878,32 +874,14 @@ struct EqEngine {
         if (status != noErr) return osFailure("Starting the aggregate device", status);
 
         updateLatency(rate);
-        health = {.callbacks = session_start_cb, .session_start_nonzero = session_start_nz, .stalled_ticks = 0};
+        health = {
+            .callbacks = session_start_cb,
+            .session_start_nonzero = session_start_nz,
+            .session_start_dropouts = session_start_dropouts,
+            .stalled_ticks = 0,
+        };
 
-        eq_voice_exclusion_mark_applied(&voice_exclusion, applied_voice.data(), applied_voice.size());
-        const std::string voice_summary = formatProcessSummary(applied_voice);
-        withMetrics([&](EqMetrics& m) {
-            m.excluded_voice_process_count = static_cast<uint32_t>(applied_voice.size());
-            std::snprintf(m.excluded_voice_processes, sizeof(m.excluded_voice_processes), "%s",
-                          voice_summary.c_str());
-        });
-        if (applied_voice != previous_applied) {
-            const std::string detail = applied_voice.empty()
-                                           ? "Restored full system tap (no active duplex voice calls)"
-                                           : ("Bypassing active voice/duplex call directly to hardware: " + voice_summary);
-            emitEvent(EQ_EVENT_VOICE_EXCLUSION_CHANGED, detail);
-        }
-
-        // If any applied process is already in exit-hold, re-arm the hold check timer.
-        int64_t hold_check_ms = 0;
-        const std::vector<uint32_t> active_now = collectDuplexVoiceProcesses(output, self);
-        if (eq_voice_exclusion_evaluate(&voice_exclusion, active_now.data(), active_now.size(), monotonicNowMs(),
-                                        &hold_check_ms) == EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD) {
-            const int64_t delay_ms = std::max<int64_t>(50, hold_check_ms);
-            scheduleAfter(delay_ms, voice_generation, ^(EqEngine* engine) {
-                engine->reconcileVoiceExclusions(false);
-            });
-        }
+        const std::string voice_summary = publishVoiceExclusion(output, self, applied_voice, previous_applied);
 
         uint32_t actual_frames = effective_frames;
         double total_latency_ms = 0.0;
@@ -1015,11 +993,14 @@ struct EqEngine {
         const AudioObjectID old_aggregate = aggregate;
         ++rate_generation;
         ++overload_generation;
+        ++overload_watch_generation;
         ++alive_generation;
         ++voice_generation;
         voice_enter_pending = false;
         ++audio_session;
         overload_pending = false;
+        eq_overload_policy_cancel_pending(&overload_policy);
+        eq_overload_watch_disarm(&overload_watch);
         removeRateListener();
         removeAliveListener();
         removeOverloadListener();
@@ -1034,6 +1015,9 @@ struct EqEngine {
         aggregate = kAudioObjectUnknown;
         if (tap != kAudioObjectUnknown) AudioHardwareDestroyProcessTap(tap);
         tap = kAudioObjectUnknown;
+        tap_description = nil;
+        tap_self = kAudioObjectUnknown;
+        tap_in_place_rejected = false;
         target = kAudioObjectUnknown;
         target_uid = nil;
         target_transport = 0;
@@ -1057,6 +1041,10 @@ struct EqEngine {
         if (phase == Phase::Live) {
             backoff.retry_limit = 1;
             eq_silent_tap_on_session_live(&silent_policy);
+            eq_tap_desync_on_session_live(&desync_policy, health.callbacks, health.session_start_nonzero,
+                                          health.session_start_dropouts);
+            eq_overload_watch_on_session_live(&overload_watch, health.callbacks, health.session_start_nonzero,
+                                              health.session_start_dropouts);
         }
         backoff.retry_ticks = 0;
         setStatus(result.status, result.message);
@@ -1071,11 +1059,18 @@ struct EqEngine {
         }
     }
 
+    enum class SilentVerifyMode {
+        IfRecentSignal, // arm post-rebuild silent-tap check when recent audio was flowing
+        ForceArm,       // always arm/preserve silent-tap check (post-overload / silent-tap retry)
+        Suppress        // never arm silent-tap check (one-shot unverified mid-session silence rebuild)
+    };
+
     void rebuild(const std::string& reason, int64_t settle_ms = EQ_REBUILD_SETTLE_MS,
-                 bool preserve_expect_signal = false) {
+                 SilentVerifyMode verify_mode = SilentVerifyMode::IfRecentSignal) {
         if (phase == Phase::Idle || phase == Phase::Asleep) return;
         ++rebuild_generation;
         const bool had_audio = hasActiveAudio();
+        const bool preserve_expect_signal = (verify_mode == SilentVerifyMode::ForceArm);
         if (had_audio) {
             const uint64_t cb = io.callbacks.load(std::memory_order_relaxed);
             const uint64_t nz = io.nonzero_callbacks.load(std::memory_order_relaxed);
@@ -1083,7 +1078,10 @@ struct EqEngine {
             if (session_nz > 0) silent_policy.ever_had_signal = true;
             const uint64_t last_sig = io.last_signal_callback.load(std::memory_order_relaxed);
             const uint32_t frames = effective_frames ? effective_frames : target_frames;
-            const bool had_recent = eq_tap_has_recent_signal(cb, session_nz, last_sig, built_rate, frames);
+            const bool had_recent =
+                (verify_mode == SilentVerifyMode::Suppress)
+                    ? false
+                    : eq_tap_has_recent_signal(cb, session_nz, last_sig, built_rate, frames);
             eq_silent_tap_prepare_rebuild(&silent_policy, had_recent, preserve_expect_signal);
 
             teardownAudio();
@@ -1093,9 +1091,9 @@ struct EqEngine {
             const int64_t delay_ms = settle_ms > 0 ? settle_ms : EQ_REBUILD_SETTLE_MS;
             os_log_info(engineLog(),
                         "Rebuild scheduled (%{public}s): settle=%{public}lldms had_recent_signal=%{public}d "
-                        "preserve_expect=%{public}d",
+                        "preserve_expect=%{public}d suppress_expect=%{public}d",
                         reason.c_str(), static_cast<long long>(delay_ms), had_recent ? 1 : 0,
-                        preserve_expect_signal ? 1 : 0);
+                        preserve_expect_signal ? 1 : 0, verify_mode == SilentVerifyMode::Suppress ? 1 : 0);
             emitEvent(EQ_EVENT_REBUILD_SCHEDULED, reason + " (settle " + std::to_string(delay_ms) + " ms)");
 
             const std::string why = reason;
@@ -1106,8 +1104,10 @@ struct EqEngine {
             return;
         }
 
-        if (preserve_expect_signal) {
+        if (verify_mode == SilentVerifyMode::ForceArm) {
             eq_silent_tap_prepare_rebuild(&silent_policy, false, true);
+        } else if (verify_mode == SilentVerifyMode::Suppress) {
+            eq_silent_tap_prepare_rebuild(&silent_policy, false, false);
         }
 
         if (last_teardown_ms > 0 && settle_ms > 0) {
@@ -1153,9 +1153,12 @@ struct EqEngine {
             const bool same = device == engine->target && uid && [uid isEqualToString:engine->target_uid ?: @""];
             if (same && engine->phase == Phase::Live) return;
             engine->backoff.retry_limit = 1;
+            eq_overload_policy_reset(&engine->overload_policy);
             eq_overload_backoff_reset(&engine->overload_backoff);
             eq_overload_burst_reset(&engine->overload_burst);
             eq_silent_tap_reset_attempts(&engine->silent_policy);
+            eq_tap_desync_reset(&engine->desync_policy);
+            eq_overload_watch_reset(&engine->overload_watch);
             os_log_info(engineLog(), "Default output device changed: new_uid=%{public}s",
                         uid ? uid.UTF8String : "unknown");
             engine->rebuild("Default output device changed");
@@ -1185,9 +1188,12 @@ struct EqEngine {
             UInt32 still_alive = 1;
             if (getProp(engine->target, kAudioDevicePropertyDeviceIsAlive, still_alive) && still_alive != 0) return;
             engine->backoff.retry_limit = 1;
+            eq_overload_policy_reset(&engine->overload_policy);
             eq_overload_backoff_reset(&engine->overload_backoff);
             eq_overload_burst_reset(&engine->overload_burst);
             eq_silent_tap_reset_attempts(&engine->silent_policy);
+            eq_tap_desync_reset(&engine->desync_policy);
+            eq_overload_watch_reset(&engine->overload_watch);
             engine->withMetrics([](EqMetrics& m) { ++m.recovery_count; });
             os_log(engineLog(), "Output device disconnected: uid=%{public}s",
                    engine->target_uid ? engine->target_uid.UTF8String : "unknown");
@@ -1207,6 +1213,64 @@ struct EqEngine {
         });
 
         const int64_t now_ms = monotonicNowMs();
+        const char* uid_cstr = target_uid ? target_uid.UTF8String : "unknown";
+
+        const uint64_t cb = io.callbacks.load(std::memory_order_relaxed);
+        const uint64_t nz = io.nonzero_callbacks.load(std::memory_order_relaxed);
+        const uint64_t dropouts = io.abrupt_zero_dropouts.load(std::memory_order_relaxed);
+        const uint64_t session_nz =
+            nz >= health.session_start_nonzero ? (nz - health.session_start_nonzero) : 0;
+        const uint64_t last_sig = io.last_signal_callback.load(std::memory_order_relaxed);
+        const uint32_t frames = effective_frames ? effective_frames : target_frames;
+        const bool had_recent = eq_tap_has_recent_signal_within_ms(
+            cb, session_nz, last_sig, built_rate, frames, EQ_OVERLOAD_RECENT_SIGNAL_MS);
+
+        if (overload_policy.active_debounce_pending || !overload_pending) {
+            int64_t active_delay_ms = 0;
+            const EqOverloadAction active_action =
+                eq_overload_policy_evaluate(&overload_policy, had_recent, now_ms, &active_delay_ms);
+
+            if (active_action == EQ_OVERLOAD_ACTION_COALESCED) {
+                os_log_info(
+                    engineLog(),
+                    "HAL overload on %{public}s coalesced into pending active-playback recovery (total=%{public}llu)",
+                    uid_cstr, static_cast<unsigned long long>(total_overloads));
+                return;
+            }
+
+            if (active_action == EQ_OVERLOAD_ACTION_SCHEDULE_ACTIVE_RECOVERY) {
+                ++overload_watch_generation;
+                eq_overload_watch_disarm(&overload_watch);
+                eq_overload_burst_reset(&overload_burst);
+                overload_pending = true;
+
+                const std::string detail =
+                    "Active-playback overload detected; scheduling debounced tap recovery (debounce " +
+                    std::to_string(active_delay_ms) + " ms, settle " +
+                    std::to_string(EQ_REBUILD_SETTLE_MS) + " ms)";
+                os_log_error(engineLog(),
+                             "Active-playback HAL overload on %{public}s (total=%{public}llu); "
+                             "scheduling debounced recovery in %{public}lldms (settle=%{public}dms)",
+                             uid_cstr, static_cast<unsigned long long>(total_overloads),
+                             static_cast<long long>(active_delay_ms), static_cast<int>(EQ_REBUILD_SETTLE_MS));
+                emitEvent(EQ_EVENT_OVERLOAD_RECOVERY, detail);
+
+                scheduleAfter(active_delay_ms, overload_generation, ^(EqEngine* engine) {
+                    eq_overload_policy_cancel_pending(&engine->overload_policy);
+                    engine->overload_pending = false;
+                    if (engine->phase != Phase::Live) return;
+                    eq_overload_burst_reset(&engine->overload_burst);
+                    engine->withMetrics([](EqMetrics& m) { ++m.recovery_count; });
+                    // Force-arm post-rebuild silent-tap verification so the rebuilt tap is confirmed live.
+                    eq_silent_tap_reset_attempts(&engine->silent_policy);
+                    eq_silent_tap_prepare_rebuild(&engine->silent_policy, true, false);
+                    engine->rebuild("Active-playback audio IO overload", EQ_REBUILD_SETTLE_MS,
+                                    SilentVerifyMode::ForceArm);
+                });
+                return;
+            }
+        }
+
         const uint64_t burst_steps = std::min<uint64_t>(events, EQ_OVERLOAD_BURST_THRESHOLD);
         bool burst_triggered = false;
         for (uint64_t i = 0; i < burst_steps; ++i) {
@@ -1215,18 +1279,39 @@ struct EqEngine {
             }
         }
 
-        const char* uid_cstr = target_uid ? target_uid.UTF8String : "unknown";
         if (!burst_triggered) {
+            bool watching = false;
+            if (!overload_pending) {
+                const bool was_armed = overload_watch.armed;
+                watching = eq_overload_watch_on_overload(&overload_watch, cb, nz, dropouts, had_recent);
+                if (watching && !was_armed) {
+                    scheduleOverloadWatchTick();
+                }
+            }
             os_log_info(engineLog(),
-                        "HAL overload blip ignored on %{public}s (window=%{public}u/%{public}u, total=%{public}llu)",
+                        "HAL overload blip ignored on %{public}s (window=%{public}u/%{public}u, total=%{public}llu, watching=%{public}d)",
                         uid_cstr, overload_burst.count, static_cast<unsigned int>(EQ_OVERLOAD_BURST_THRESHOLD),
-                        static_cast<unsigned long long>(total_overloads));
-            emitEvent(EQ_EVENT_OVERLOAD_IGNORED,
-                      "Overload blip ignored (" + std::to_string(overload_burst.count) + "/" +
-                          std::to_string(EQ_OVERLOAD_BURST_THRESHOLD) + " in " +
-                          std::to_string(EQ_OVERLOAD_BURST_WINDOW_MS) + " ms window)");
+                        static_cast<unsigned long long>(total_overloads), watching ? 1 : 0);
+            std::string detail;
+            if (had_recent) {
+                detail = "Active-playback overload inside " + std::to_string(EQ_OVERLOAD_ACTIVE_COOLDOWN_MS) +
+                         " ms cooldown (" + std::to_string(overload_burst.count) + "/" +
+                         std::to_string(EQ_OVERLOAD_BURST_THRESHOLD) + " in " +
+                         std::to_string(EQ_OVERLOAD_BURST_WINDOW_MS) + " ms window)";
+            } else {
+                detail = "Overload blip ignored (" + std::to_string(overload_burst.count) + "/" +
+                         std::to_string(EQ_OVERLOAD_BURST_THRESHOLD) + " in " +
+                         std::to_string(EQ_OVERLOAD_BURST_WINDOW_MS) + " ms window)";
+            }
+            if (watching) {
+                detail += "; watching tap signal";
+            }
+            emitEvent(EQ_EVENT_OVERLOAD_IGNORED, detail);
             return;
         }
+
+        ++overload_watch_generation;
+        eq_overload_watch_disarm(&overload_watch);
 
         if (overload_pending) {
             os_log(engineLog(),
@@ -1266,10 +1351,13 @@ struct EqEngine {
     void serviceRestarted() {
         if (phase == Phase::Idle) return;
         os_log_error(engineLog(), "Core Audio service restarted; tearing down and rescheduling");
-        removeProcessListeners();
+        removeProcessListeners(false);
         removeSystemListeners();
         teardownAudio();
+        eq_overload_policy_reset(&overload_policy);
         eq_voice_exclusion_reset(&voice_exclusion);
+        eq_tap_desync_reset(&desync_policy);
+        eq_overload_watch_reset(&overload_watch);
         voice_exclusion_target = kAudioObjectUnknown;
         clearExcludedVoiceMetrics();
         addSystemListeners();
@@ -1287,6 +1375,7 @@ struct EqEngine {
         ++voice_generation;
         voice_enter_pending = false;
         teardownAudio();
+        eq_overload_policy_reset(&overload_policy);
         eq_voice_exclusion_reset(&voice_exclusion);
         voice_exclusion_target = kAudioObjectUnknown;
         clearExcludedVoiceMetrics();
@@ -1298,7 +1387,10 @@ struct EqEngine {
         if (phase != Phase::Asleep) return;
         os_log_info(engineLog(), "System woke from sleep; scheduling tap rebuild");
         backoff.retry_limit = 1;
+        eq_overload_policy_reset(&overload_policy);
         eq_overload_burst_reset(&overload_burst);
+        eq_tap_desync_reset(&desync_policy);
+        eq_overload_watch_reset(&overload_watch);
         emitEvent(EQ_EVENT_WAKE, "System woke from sleep");
         scheduleRebuild(kWakeDelayMs, "System woke from sleep");
     }
@@ -1308,6 +1400,123 @@ struct EqEngine {
             m.excluded_voice_process_count = 0;
             m.excluded_voice_processes[0] = '\0';
         });
+    }
+
+    static NSArray<NSNumber*>* tapExclusionList(AudioObjectID self, const std::vector<uint32_t>& voice) {
+        NSMutableArray<NSNumber*>* excluded = [NSMutableArray arrayWithCapacity:1 + voice.size()];
+        [excluded addObject:@(self)];
+        for (uint32_t voice_id : voice) [excluded addObject:@(voice_id)];
+        return excluded;
+    }
+
+    // Voice processes to keep out of the tap: those active now plus any the policy still holds
+    // (exit hold), limited to processes Core Audio still knows about.
+    std::vector<uint32_t> composeAppliedVoice(AudioObjectID output, AudioObjectID self) {
+        const auto live_processes =
+            getObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList);
+        std::vector<uint32_t> applied = collectDuplexVoiceProcesses(output, self);
+        uint32_t desired_buf[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+        const size_t desired_count =
+            eq_voice_exclusion_desired_ids(&voice_exclusion, desired_buf, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+        for (size_t i = 0; i < desired_count; ++i) {
+            const AudioObjectID id = static_cast<AudioObjectID>(desired_buf[i]);
+            if (id == self || id == kAudioObjectUnknown) continue;
+            if (std::find(live_processes.begin(), live_processes.end(), id) != live_processes.end()) {
+                applied.push_back(desired_buf[i]);
+            }
+        }
+        std::sort(applied.begin(), applied.end());
+        applied.erase(std::unique(applied.begin(), applied.end()), applied.end());
+        if (applied.size() > EQ_MAX_EXCLUDED_VOICE_PROCESSES) applied.resize(EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+        return applied;
+    }
+
+    // Records the exclusion set the tap now carries, publishes it, and re-arms the exit-hold timer.
+    std::string publishVoiceExclusion(AudioObjectID output, AudioObjectID self, const std::vector<uint32_t>& applied,
+                                      const std::vector<uint32_t>& previous) {
+        eq_voice_exclusion_mark_applied(&voice_exclusion, applied.data(), applied.size());
+        const std::string summary = formatProcessSummary(applied);
+        withMetrics([&](EqMetrics& m) {
+            m.excluded_voice_process_count = static_cast<uint32_t>(applied.size());
+            std::snprintf(m.excluded_voice_processes, sizeof(m.excluded_voice_processes), "%s", summary.c_str());
+        });
+        if (applied != previous) {
+            emitEvent(EQ_EVENT_VOICE_EXCLUSION_CHANGED,
+                      applied.empty() ? "Restored full system tap (no active voice calls)"
+                                      : ("Bypassing active voice call directly to hardware: " + summary));
+        }
+        int64_t hold_check_ms = 0;
+        const std::vector<uint32_t> active_now = collectDuplexVoiceProcesses(output, self);
+        if (eq_voice_exclusion_evaluate(&voice_exclusion, active_now.data(), active_now.size(), monotonicNowMs(),
+                                        &hold_check_ms) == EQ_VOICE_EXCLUSION_WAIT_EXIT_HOLD) {
+            const int64_t delay_ms = std::max<int64_t>(50, hold_check_ms);
+            scheduleAfter(delay_ms, voice_generation, ^(EqEngine* engine) {
+                engine->reconcileVoiceExclusions(false);
+            });
+        }
+        return summary;
+    }
+
+    // Rewrites the live tap's process list. Returns noErr only if Core Audio accepted the new
+    // description and reports it back, so a silent no-op is treated as a rejection.
+    OSStatus rewriteTapExclusions(const std::vector<uint32_t>& applied) {
+        if (tap == kAudioObjectUnknown || !tap_description) return kAudioHardwareBadObjectError;
+        NSArray<NSNumber*>* const wanted = tapExclusionList(tap_self, applied);
+        NSArray<NSNumber*>* const previous = tap_description.processes;
+        tap_description.processes = wanted;
+        const AudioObjectPropertyAddress address{kAudioTapPropertyDescription, kAudioObjectPropertyScopeGlobal,
+                                                 kAudioObjectPropertyElementMain};
+        __unsafe_unretained CATapDescription* const argument = tap_description;
+        OSStatus status = AudioObjectSetPropertyData(tap, &address, 0, nullptr, sizeof(argument), &argument);
+        if (status == noErr) {
+            CFTypeRef raw = nullptr;
+            UInt32 size = sizeof(raw);
+            status = AudioObjectGetPropertyData(tap, &address, 0, nullptr, &size, &raw);
+            CATapDescription* const readback = (__bridge_transfer CATapDescription*)raw;
+            if (status == noErr &&
+                (!readback || ![[NSSet setWithArray:readback.processes] isEqualToSet:[NSSet setWithArray:wanted]])) {
+                status = kAudioHardwareUnspecifiedError;
+            }
+        }
+        if (status != noErr) tap_description.processes = previous;
+        return status;
+    }
+
+    // Applies a change in the excluded voice set: in place on the live tap when Core Audio allows
+    // it (no unmute gap for everything else that is playing), otherwise via a full rebuild.
+    void applyVoiceExclusionChange(const std::string& reason) {
+        const std::vector<uint32_t> previous(voice_exclusion.applied_ids,
+                                             voice_exclusion.applied_ids + voice_exclusion.applied_count);
+        const AudioObjectID self = tap_self != kAudioObjectUnknown ? tap_self : translateOwnProcess();
+        const std::vector<uint32_t> applied = composeAppliedVoice(target, self);
+        const bool tap_live = phase == Phase::Live && tap != kAudioObjectUnknown && tap_description != nil;
+        switch (eq_tap_exclusion_update_strategy(tap_live, tap_in_place_rejected, previous.data(), previous.size(),
+                                                 applied.data(), applied.size())) {
+            case EQ_TAP_EXCLUSION_UPDATE_NONE:
+                publishVoiceExclusion(target, self, applied, previous);
+                return;
+            case EQ_TAP_EXCLUSION_UPDATE_IN_PLACE: {
+                const OSStatus status = rewriteTapExclusions(applied);
+                if (status == noErr) {
+                    const std::string summary = publishVoiceExclusion(target, self, applied, previous);
+                    const std::string detail =
+                        reason + ": tap exclusions updated in place (" + (summary.empty() ? "none" : summary) + ")";
+                    os_log_info(engineLog(), "%{public}s", detail.c_str());
+                    emitEvent(EQ_EVENT_VOICE_EXCLUSION_IN_PLACE, detail);
+                    return;
+                }
+                tap_in_place_rejected = true;
+                const std::string detail =
+                    reason + ": in-place tap update rejected (" + describeStatus(status) + "), rebuilding";
+                os_log_error(engineLog(), "%{public}s", detail.c_str());
+                emitEvent(EQ_EVENT_VOICE_EXCLUSION_IN_PLACE_FAILED, detail);
+                rebuild(reason, EQ_REBUILD_SETTLE_MS);
+                return;
+            }
+            case EQ_TAP_EXCLUSION_UPDATE_REBUILD:
+                rebuild(reason, EQ_REBUILD_SETTLE_MS);
+                return;
+        }
     }
 
     void processListChanged() {
@@ -1362,7 +1571,7 @@ struct EqEngine {
                 os_log_info(engineLog(),
                             "Duplex voice/VPIO call detected; excluding from tap: %{public}s",
                             summary.c_str());
-                rebuild("Voice call active (" + summary + ")", EQ_REBUILD_SETTLE_MS);
+                applyVoiceExclusionChange("Voice call active (" + summary + ")");
                 return;
             }
             case EQ_VOICE_EXCLUSION_EXIT: {
@@ -1375,10 +1584,10 @@ struct EqEngine {
                 const std::string summary = formatProcessSummary(desired);
                 if (desired.empty()) {
                     os_log_info(engineLog(), "Duplex voice/VPIO call ended; restoring full system tap");
-                    rebuild("Voice call ended", EQ_REBUILD_SETTLE_MS);
+                    applyVoiceExclusionChange("Voice call ended");
                 } else {
                     os_log_info(engineLog(), "Duplex voice/VPIO exclusion updated: %{public}s", summary.c_str());
-                    rebuild("Voice call updated (" + summary + ")", EQ_REBUILD_SETTLE_MS);
+                    applyVoiceExclusionChange("Voice call updated (" + summary + ")");
                 }
                 return;
             }
@@ -1408,8 +1617,12 @@ struct EqEngine {
             health.stalled_ticks = 0;
             backoff.stall_limit = kStallTicks;
             checkForSilentTap(playing);
+            if (phase == Phase::Live) checkForTapDesync(playing);
+            if (phase == Phase::Live) observeOverloadWatchPlayback(playing);
             return;
         }
+        checkForTapDesync(playing);
+        observeOverloadWatchPlayback(playing);
         if (!playing) {
             health.stalled_ticks = 0;
             return;
@@ -1451,7 +1664,7 @@ struct EqEngine {
                 os_log_error(engineLog(), "%{public}s on %{public}s", detail.c_str(),
                              target_uid ? target_uid.UTF8String : "unknown");
                 emitEvent(EQ_EVENT_SILENT_TAP_RECOVERY, detail);
-                rebuild(detail, EQ_SILENT_RECOVERY_SETTLE_MS, true);
+                rebuild(detail, EQ_SILENT_RECOVERY_SETTLE_MS, SilentVerifyMode::ForceArm);
                 return;
             }
             case EQ_SILENT_ACTION_EXHAUSTED: {
@@ -1475,6 +1688,151 @@ struct EqEngine {
         }
     }
 
+    // Detects mid-session HALS_MultiTap cursor desync (sparse blips slamming to 0.0f,
+    // duty-cycle-independent high-rate abrupt-zero chopping, or active-to-abrupt-silence
+    // writer-overload wedges) and rebuilds with a bounded retry budget.
+    void checkForTapDesync(bool playing) {
+        const uint64_t cb = io.callbacks.load(std::memory_order_relaxed);
+        const uint64_t nz = io.nonzero_callbacks.load(std::memory_order_relaxed);
+        const uint64_t dropouts = io.abrupt_zero_dropouts.load(std::memory_order_relaxed);
+        const uint64_t prev_dropouts = desync_policy.has_baseline ? desync_policy.last_abrupt_zero_dropouts : dropouts;
+        const uint64_t dropout_delta = dropouts >= prev_dropouts ? (dropouts - prev_dropouts) : 0;
+        const EqTapDesyncAction action =
+            eq_tap_desync_evaluate(&desync_policy, cb, nz, dropouts, playing);
+
+        switch (action) {
+            case EQ_TAP_DESYNC_ACTION_NONE:
+                return;
+            case EQ_TAP_DESYNC_ACTION_RECOVER: {
+                const EqTapDesyncTrigger trigger = desync_policy.last_trigger;
+                const bool is_abrupt_silence = (trigger == EQ_TAP_DESYNC_TRIGGER_ABRUPT_SILENCE);
+                withMetrics([is_abrupt_silence](EqMetrics& m) {
+                    ++m.recovery_count;
+                    if (is_abrupt_silence) {
+                        ++m.silent_recovery_count;
+                    } else {
+                        ++m.desync_recovery_count;
+                    }
+                });
+                std::string detail;
+                if (is_abrupt_silence) {
+                    detail = "Mid-session abrupt silent tap detected; recovery attempt " +
+                             std::to_string(desync_policy.retries) + "/" +
+                             std::to_string(EQ_TAP_DESYNC_MAX_RETRIES) +
+                             " (onset_dropouts=+" + std::to_string(desync_policy.abrupt_silence_onset_dropouts) +
+                             ", silent_ticks=" + std::to_string(EQ_TAP_DESYNC_ABRUPT_SILENCE_TICKS) +
+                             ", total=" + std::to_string(dropouts) + ")";
+                } else {
+                    const std::string kind_text = (trigger == EQ_TAP_DESYNC_TRIGGER_CHOP)
+                                                      ? "Mid-session tap chopping detected"
+                                                      : "Mid-session tap desync detected";
+                    detail = kind_text + "; recovery attempt " +
+                             std::to_string(desync_policy.retries) + "/" +
+                             std::to_string(EQ_TAP_DESYNC_MAX_RETRIES) +
+                             " (dropouts=+" + std::to_string(dropout_delta) +
+                             ", total=" + std::to_string(dropouts) + ")";
+                }
+                os_log_error(engineLog(), "%{public}s on %{public}s", detail.c_str(),
+                             target_uid ? target_uid.UTF8String : "unknown");
+                emitEvent(is_abrupt_silence ? EQ_EVENT_MID_SESSION_SILENT_RECOVERY : EQ_EVENT_TAP_DESYNC_RECOVERY,
+                          detail);
+                const SilentVerifyMode verify_mode =
+                    eq_tap_desync_should_arm_silent_verify(&desync_policy)
+                        ? SilentVerifyMode::IfRecentSignal
+                        : SilentVerifyMode::Suppress;
+                rebuild(detail, EQ_SILENT_RECOVERY_SETTLE_MS, verify_mode);
+                return;
+            }
+            case EQ_TAP_DESYNC_ACTION_EXHAUSTED: {
+                const std::string detail =
+                    "Tap desync recovery exhausted after " + std::to_string(EQ_TAP_DESYNC_MAX_RETRIES) +
+                    " attempts; halting automatic retries until clean playback resumes (dropouts=+" +
+                    std::to_string(dropout_delta) + ", total=" + std::to_string(dropouts) + ")";
+                os_log_error(engineLog(), "%{public}s on %{public}s", detail.c_str(),
+                             target_uid ? target_uid.UTF8String : "unknown");
+                emitEvent(EQ_EVENT_TAP_DESYNC_EXHAUSTED, detail);
+                return;
+            }
+        }
+    }
+
+    void scheduleOverloadWatchTick() {
+        scheduleAfter(EQ_OVERLOAD_WATCH_TICK_MS, overload_watch_generation, ^(EqEngine* engine) {
+            engine->overloadWatchTick();
+        });
+    }
+
+    // Watches tap signal health at 1s granularity right after an ignored HAL overload so a
+    // single SafetyViolation that wedges HALS_MultiTap into silence (~2s) or chopping (1-2s)
+    // recovers cleanly without waiting for the slower fallback watchdog.
+    void overloadWatchTick() {
+        if (phase != Phase::Live || !overload_watch.armed) return;
+        const bool playing =
+            otherProcessPlaysTo(target, voice_exclusion.applied_ids, voice_exclusion.applied_count);
+        const uint64_t cb = io.callbacks.load(std::memory_order_relaxed);
+        const uint64_t nz = io.nonzero_callbacks.load(std::memory_order_relaxed);
+        const uint64_t dropouts = io.abrupt_zero_dropouts.load(std::memory_order_relaxed);
+        const uint64_t prev_dropouts =
+            overload_watch.has_baseline ? overload_watch.last_abrupt_zero_dropouts : dropouts;
+        const uint64_t dropout_delta = dropouts >= prev_dropouts ? (dropouts - prev_dropouts) : 0;
+        const EqOverloadWatchAction action =
+            eq_overload_watch_evaluate(&overload_watch, cb, nz, dropouts, playing);
+
+        switch (action) {
+            case EQ_OVERLOAD_WATCH_ACTION_NONE:
+                if (overload_watch.armed && phase == Phase::Live) {
+                    scheduleOverloadWatchTick();
+                }
+                return;
+            case EQ_OVERLOAD_WATCH_ACTION_RECOVER: {
+                const bool is_chop = overload_watch.last_trigger_was_chop;
+                withMetrics([is_chop](EqMetrics& m) {
+                    ++m.recovery_count;
+                    if (is_chop) {
+                        ++m.desync_recovery_count;
+                    } else {
+                        ++m.silent_recovery_count;
+                    }
+                });
+                const std::string detail =
+                    std::string(is_chop ? "Post-overload tap chopping detected" : "Post-overload silent tap detected") +
+                    "; recovery attempt " + std::to_string(overload_watch.retries) + "/" +
+                    std::to_string(EQ_OVERLOAD_WATCH_MAX_RETRIES) +
+                    " (dropouts=+" + std::to_string(dropout_delta) +
+                    ", total=" + std::to_string(dropouts) + ")";
+                os_log_error(engineLog(), "%{public}s on %{public}s", detail.c_str(),
+                             target_uid ? target_uid.UTF8String : "unknown");
+                emitEvent(is_chop ? EQ_EVENT_OVERLOAD_CHOP_RECOVERY : EQ_EVENT_OVERLOAD_SILENT_RECOVERY, detail);
+                // Arm post-rebuild silent-tap verification as well so the rebuilt tap is confirmed live.
+                eq_silent_tap_reset_attempts(&silent_policy);
+                eq_silent_tap_prepare_rebuild(&silent_policy, true, false);
+                rebuild(detail, EQ_SILENT_RECOVERY_SETTLE_MS, SilentVerifyMode::ForceArm);
+                return;
+            }
+            case EQ_OVERLOAD_WATCH_ACTION_EXHAUSTED: {
+                const bool is_chop = overload_watch.last_trigger_was_chop;
+                const std::string detail =
+                    std::string(is_chop ? "Post-overload tap chopping recovery exhausted after "
+                                        : "Post-overload silent tap recovery exhausted after ") +
+                    std::to_string(EQ_OVERLOAD_WATCH_MAX_RETRIES) +
+                    " attempts; halting automatic retries until clean playback resumes (dropouts=+" +
+                    std::to_string(dropout_delta) + ", total=" + std::to_string(dropouts) + ")";
+                os_log_error(engineLog(), "%{public}s on %{public}s", detail.c_str(),
+                             target_uid ? target_uid.UTF8String : "unknown");
+                emitEvent(is_chop ? EQ_EVENT_OVERLOAD_CHOP_EXHAUSTED : EQ_EVENT_OVERLOAD_SILENT_EXHAUSTED, detail);
+                return;
+            }
+        }
+    }
+
+    void observeOverloadWatchPlayback(bool playing) {
+        if (phase != Phase::Live || overload_watch.armed) return;
+        const uint64_t cb = io.callbacks.load(std::memory_order_relaxed);
+        const uint64_t nz = io.nonzero_callbacks.load(std::memory_order_relaxed);
+        const uint64_t dropouts = io.abrupt_zero_dropouts.load(std::memory_order_relaxed);
+        eq_overload_watch_observe_playback(&overload_watch, cb, nz, dropouts, playing);
+    }
+
     // ---- listeners ---------------------------------------------------------
 
     bool installListener(AudioObjectID object, AudioObjectPropertySelector selector,
@@ -1492,8 +1850,10 @@ struct EqEngine {
                         AudioObjectPropertyListenerBlock __strong& slot,
                         AudioObjectPropertyScope scope = kAudioObjectPropertyScopeGlobal) {
         if (!slot) return;
-        const auto addr = propAddress(selector, scope);
-        AudioObjectRemovePropertyListenerBlock(object, &addr, control, slot);
+        if (object != kAudioObjectUnknown) {
+            const auto addr = propAddress(selector, scope);
+            AudioObjectRemovePropertyListenerBlock(object, &addr, control, slot);
+        }
         slot = nil;
     }
 
@@ -1520,13 +1880,20 @@ struct EqEngine {
         removeListener(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList, process_list_listener);
     }
 
-    void detachObservedProcess(ObservedProcess& entry) {
-        removeListener(entry.object_id, kAudioProcessPropertyIsRunningInput, entry.in_running);
-        removeListener(entry.object_id, kAudioProcessPropertyIsRunningOutput, entry.out_running);
-        removeListener(entry.object_id, kAudioProcessPropertyDevices, entry.in_devices,
-                       kAudioObjectPropertyScopeInput);
-        removeListener(entry.object_id, kAudioProcessPropertyDevices, entry.out_devices,
-                       kAudioObjectPropertyScopeOutput);
+    void detachObservedProcess(ObservedProcess& entry, bool remove_from_hal) {
+        if (remove_from_hal) {
+            removeListener(entry.object_id, kAudioProcessPropertyIsRunningInput, entry.in_running);
+            removeListener(entry.object_id, kAudioProcessPropertyIsRunningOutput, entry.out_running);
+            removeListener(entry.object_id, kAudioProcessPropertyDevices, entry.in_devices,
+                           kAudioObjectPropertyScopeInput);
+            removeListener(entry.object_id, kAudioProcessPropertyDevices, entry.out_devices,
+                           kAudioObjectPropertyScopeOutput);
+        } else {
+            entry.in_running = nil;
+            entry.out_running = nil;
+            entry.in_devices = nil;
+            entry.out_devices = nil;
+        }
     }
 
     void syncProcessListeners() {
@@ -1534,12 +1901,14 @@ struct EqEngine {
         const auto current = getObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList);
 
         // Detach listeners from process objects that disappeared or are our own process.
+        // Skip HAL removal when the process object is already gone to avoid spurious
+        // CoreAudio "no object with given ID" warnings on transient exited processes.
         auto it = observed_processes.begin();
         while (it != observed_processes.end()) {
-            const bool keep = it->object_id != self &&
-                              std::find(current.begin(), current.end(), it->object_id) != current.end();
+            const bool still_listed = std::find(current.begin(), current.end(), it->object_id) != current.end();
+            const bool keep = it->object_id != self && still_listed;
             if (!keep) {
-                detachObservedProcess(*it);
+                detachObservedProcess(*it, still_listed);
                 it = observed_processes.erase(it);
             } else {
                 ++it;
@@ -1573,9 +1942,15 @@ struct EqEngine {
         }
     }
 
-    void removeProcessListeners() {
+    void removeProcessListeners(bool remove_from_hal = true) {
+        std::vector<AudioObjectID> current;
+        if (remove_from_hal && !observed_processes.empty()) {
+            current = getObjectList(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList);
+        }
         for (ObservedProcess& entry : observed_processes) {
-            detachObservedProcess(entry);
+            const bool still_listed =
+                remove_from_hal && std::find(current.begin(), current.end(), entry.object_id) != current.end();
+            detachObservedProcess(entry, still_listed);
         }
         observed_processes.clear();
     }
@@ -1631,8 +2006,10 @@ struct EqEngine {
 
     void removeOverloadListener() {
         if (!overload_listener) return;
-        const auto addr = propAddress(kAudioDeviceProcessorOverload, kAudioObjectPropertyScopeWildcard);
-        AudioObjectRemovePropertyListenerBlock(overload_listener_device, &addr, nullptr, overload_listener);
+        if (overload_listener_device != kAudioObjectUnknown) {
+            const auto addr = propAddress(kAudioDeviceProcessorOverload, kAudioObjectPropertyScopeWildcard);
+            AudioObjectRemovePropertyListenerBlock(overload_listener_device, &addr, nullptr, overload_listener);
+        }
         overload_listener = nil;
         overload_listener_device = kAudioObjectUnknown;
     }
@@ -1750,12 +2127,16 @@ struct EqEngine {
         ++device_generation;
         ++rate_generation;
         ++overload_generation;
+        ++overload_watch_generation;
         ++alive_generation;
         ++voice_generation;
         voice_enter_pending = false;
         overload_pending = false;
+        eq_overload_policy_reset(&overload_policy);
         eq_overload_backoff_reset(&overload_backoff);
         eq_overload_burst_reset(&overload_burst);
+        eq_tap_desync_reset(&desync_policy);
+        eq_overload_watch_reset(&overload_watch);
         eq_voice_exclusion_reset(&voice_exclusion);
         voice_exclusion_target = kAudioObjectUnknown;
         clearExcludedVoiceMetrics();
@@ -1853,10 +2234,12 @@ void eq_engine_get_metrics(const EqEngine* engine, EqMetrics* out_metrics) {
     const uint64_t cb = engine->io.callbacks.load(std::memory_order_relaxed);
     const uint64_t nz = engine->io.nonzero_callbacks.load(std::memory_order_relaxed);
     const uint64_t last_sig = engine->io.last_signal_callback.load(std::memory_order_relaxed);
+    const uint64_t dropouts = engine->io.abrupt_zero_dropouts.load(std::memory_order_relaxed);
     const uint64_t session_start_nz = engine->session_start_nonzero_atomic.load(std::memory_order_relaxed);
     const uint64_t session_nz = nz >= session_start_nz ? (nz - session_start_nz) : 0;
     out_metrics->callbacks_processed = cb;
     out_metrics->nonzero_callbacks = nz;
+    out_metrics->abrupt_zero_dropouts = dropouts;
     out_metrics->signal_active =
         (out_metrics->status == EQ_STATUS_RUNNING) &&
         eq_tap_has_recent_signal(cb, session_nz, last_sig, out_metrics->sample_rate, out_metrics->buffer_frames);
@@ -2046,6 +2429,47 @@ bool eq_overload_burst_record(EqOverloadBurst* state, int64_t now_ms) {
     return false;
 }
 
+void eq_overload_policy_reset(EqOverloadPolicy* state) {
+    if (!state) return;
+    std::memset(state, 0, sizeof(*state));
+}
+
+void eq_overload_policy_cancel_pending(EqOverloadPolicy* state) {
+    if (!state) return;
+    state->active_debounce_pending = false;
+}
+
+EqOverloadAction eq_overload_policy_evaluate(
+    EqOverloadPolicy* state,
+    bool has_recent_signal,
+    int64_t now_ms,
+    int64_t* out_delay_ms
+) {
+    if (out_delay_ms) *out_delay_ms = 0;
+    if (!state) return EQ_OVERLOAD_ACTION_IGNORE_IDLE;
+
+    if (state->active_debounce_pending) {
+        return EQ_OVERLOAD_ACTION_COALESCED;
+    }
+    if (!has_recent_signal) {
+        return EQ_OVERLOAD_ACTION_IGNORE_IDLE;
+    }
+
+    if (state->has_active_recovery) {
+        const int64_t elapsed =
+            now_ms >= state->last_active_recovery_ms ? (now_ms - state->last_active_recovery_ms) : 0;
+        if (elapsed < EQ_OVERLOAD_ACTIVE_COOLDOWN_MS) {
+            return EQ_OVERLOAD_ACTION_COOLDOWN_WATCH;
+        }
+    }
+
+    state->active_debounce_pending = true;
+    state->has_active_recovery = true;
+    state->last_active_recovery_ms = now_ms;
+    if (out_delay_ms) *out_delay_ms = EQ_OVERLOAD_ACTIVE_DEBOUNCE_MS;
+    return EQ_OVERLOAD_ACTION_SCHEDULE_ACTIVE_RECOVERY;
+}
+
 void eq_silent_tap_reset_all(EqSilentTapPolicy* state) {
     if (!state) return;
     std::memset(state, 0, sizeof(*state));
@@ -2086,6 +2510,26 @@ void eq_silent_tap_prepare_rebuild(EqSilentTapPolicy* state, bool had_recent_sig
     }
 }
 
+bool eq_tap_has_recent_signal_within_ms(
+    uint64_t callbacks,
+    uint64_t session_nonzero_callbacks,
+    uint64_t last_signal_callback,
+    double sample_rate,
+    uint32_t buffer_frames,
+    int64_t window_ms
+) {
+    if (session_nonzero_callbacks == 0 || window_ms <= 0) return false;
+    if (last_signal_callback >= callbacks) return true;
+    const double window_sec = static_cast<double>(window_ms) / 1000.0;
+    uint64_t window_callbacks = static_cast<uint64_t>(std::max(1.0, std::ceil(100.0 * window_sec)));
+    if (std::isfinite(sample_rate) && sample_rate > 0.0 && buffer_frames > 0) {
+        const double callbacks_per_sec = sample_rate / static_cast<double>(buffer_frames);
+        const double raw_window = callbacks_per_sec * window_sec;
+        window_callbacks = static_cast<uint64_t>(std::max(1.0, std::ceil(raw_window)));
+    }
+    return (callbacks - last_signal_callback) <= window_callbacks;
+}
+
 bool eq_tap_has_recent_signal(
     uint64_t callbacks,
     uint64_t session_nonzero_callbacks,
@@ -2093,15 +2537,9 @@ bool eq_tap_has_recent_signal(
     double sample_rate,
     uint32_t buffer_frames
 ) {
-    if (session_nonzero_callbacks == 0) return false;
-    if (last_signal_callback >= callbacks) return true;
-    uint64_t window_callbacks = 500;
-    if (std::isfinite(sample_rate) && sample_rate > 0.0 && buffer_frames > 0) {
-        const double callbacks_per_sec = sample_rate / static_cast<double>(buffer_frames);
-        const double raw_window = callbacks_per_sec * (static_cast<double>(EQ_RECENT_SIGNAL_WINDOW_MS) / 1000.0);
-        window_callbacks = static_cast<uint64_t>(std::max(1.0, std::ceil(raw_window)));
-    }
-    return (callbacks - last_signal_callback) <= window_callbacks;
+    return eq_tap_has_recent_signal_within_ms(
+        callbacks, session_nonzero_callbacks, last_signal_callback,
+        sample_rate, buffer_frames, EQ_RECENT_SIGNAL_WINDOW_MS);
 }
 
 EqSilentTapAction eq_silent_tap_evaluate(
@@ -2146,10 +2584,408 @@ EqSilentTapAction eq_silent_tap_evaluate(
     return EQ_SILENT_ACTION_NONE;
 }
 
+void eq_tap_desync_reset(EqTapDesyncPolicy* state) {
+    if (!state) return;
+    std::memset(state, 0, sizeof(*state));
+}
+
+void eq_tap_desync_on_session_live(
+    EqTapDesyncPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts
+) {
+    if (!state) return;
+    std::memset(state->window, 0, sizeof(state->window));
+    state->window_head = 0;
+    state->window_count = 0;
+    state->chop_ticks = 0;
+    state->healthy_ticks = 0;
+    state->abrupt_silence_ticks = 0;
+    state->last_trigger = EQ_TAP_DESYNC_TRIGGER_NONE;
+    state->had_active_playback = false;
+    state->abrupt_silence_armed = false;
+    state->abrupt_silence_onset_dropouts = 0;
+    state->has_baseline = true;
+    state->last_callbacks = callbacks;
+    state->last_nonzero_callbacks = nonzero_callbacks;
+    state->last_abrupt_zero_dropouts = abrupt_zero_dropouts;
+}
+
+bool eq_tap_desync_should_arm_silent_verify(const EqTapDesyncPolicy* state) {
+    if (!state) return true;
+    return state->last_trigger != EQ_TAP_DESYNC_TRIGGER_ABRUPT_SILENCE;
+}
+
+EqTapDesyncAction eq_tap_desync_evaluate(
+    EqTapDesyncPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts,
+    bool other_process_playing
+) {
+    if (!state) return EQ_TAP_DESYNC_ACTION_NONE;
+    if (!state->has_baseline) {
+        eq_tap_desync_on_session_live(state, callbacks, nonzero_callbacks, abrupt_zero_dropouts);
+        return EQ_TAP_DESYNC_ACTION_NONE;
+    }
+
+    const uint64_t cb_delta =
+        callbacks >= state->last_callbacks ? (callbacks - state->last_callbacks) : 0;
+    const uint64_t raw_nz_delta =
+        nonzero_callbacks >= state->last_nonzero_callbacks ? (nonzero_callbacks - state->last_nonzero_callbacks) : 0;
+    const uint64_t nz_delta = std::min(raw_nz_delta, cb_delta);
+    const uint64_t dropout_delta =
+        abrupt_zero_dropouts >= state->last_abrupt_zero_dropouts
+            ? (abrupt_zero_dropouts - state->last_abrupt_zero_dropouts)
+            : 0;
+
+    state->last_callbacks = callbacks;
+    state->last_nonzero_callbacks = nonzero_callbacks;
+    state->last_abrupt_zero_dropouts = abrupt_zero_dropouts;
+
+    if (!other_process_playing || cb_delta == 0) {
+        std::memset(state->window, 0, sizeof(state->window));
+        state->window_head = 0;
+        state->window_count = 0;
+        state->chop_ticks = 0;
+        state->healthy_ticks = 0;
+        state->abrupt_silence_ticks = 0;
+        state->had_active_playback = false;
+        state->abrupt_silence_armed = false;
+        state->abrupt_silence_onset_dropouts = 0;
+        return EQ_TAP_DESYNC_ACTION_NONE;
+    }
+
+    state->window[state->window_head] = {
+        .cb_delta = cb_delta,
+        .nz_delta = nz_delta,
+        .dropout_delta = dropout_delta,
+    };
+    state->window_head = (state->window_head + 1) % EQ_TAP_DESYNC_WINDOW_TICKS;
+    if (state->window_count < EQ_TAP_DESYNC_WINDOW_TICKS) {
+        ++state->window_count;
+    }
+
+    uint64_t win_cb = 0;
+    uint64_t win_nz = 0;
+    uint64_t win_dropouts = 0;
+    for (uint32_t i = 0; i < state->window_count; ++i) {
+        win_cb += state->window[i].cb_delta;
+        win_nz += state->window[i].nz_delta;
+        win_dropouts += state->window[i].dropout_delta;
+    }
+
+    const double tick_nz_ratio = static_cast<double>(nz_delta) / static_cast<double>(cb_delta);
+    if (tick_nz_ratio >= EQ_TAP_DESYNC_HEALTHY_RATIO &&
+        dropout_delta <= EQ_TAP_DESYNC_HEALTHY_MAX_DROPOUTS) {
+        ++state->healthy_ticks;
+        if (state->healthy_ticks >= EQ_TAP_DESYNC_SILENCE_ARM_HEALTHY_TICKS) {
+            state->had_active_playback = true;
+        }
+        if (state->healthy_ticks >= EQ_TAP_DESYNC_HEALTHY_RESET_TICKS) {
+            state->retries = 0;
+            state->exhausted_reported = false;
+            state->healthy_ticks = EQ_TAP_DESYNC_HEALTHY_RESET_TICKS;
+        }
+    } else {
+        state->healthy_ticks = 0;
+    }
+
+    bool abrupt_silence_triggered = false;
+    if (nz_delta > 0) {
+        state->abrupt_silence_ticks = 0;
+        if (dropout_delta > 0 && state->had_active_playback) {
+            state->abrupt_silence_armed = true;
+            state->abrupt_silence_onset_dropouts = dropout_delta;
+        } else if (dropout_delta == 0) {
+            state->abrupt_silence_armed = false;
+            state->abrupt_silence_onset_dropouts = 0;
+        }
+    } else {
+        if (dropout_delta > 0 && state->had_active_playback && !state->abrupt_silence_armed) {
+            state->abrupt_silence_armed = true;
+            state->abrupt_silence_onset_dropouts = dropout_delta;
+        }
+        if (state->abrupt_silence_armed) {
+            ++state->abrupt_silence_ticks;
+            if (state->abrupt_silence_ticks >= EQ_TAP_DESYNC_ABRUPT_SILENCE_TICKS) {
+                abrupt_silence_triggered = true;
+            }
+        } else if (dropout_delta == 0) {
+            // Smooth fade-out reached pure silence without an abrupt cut: clear active latch so a
+            // later isolated chime/beep while an idle tab holds runningOutput=1 cannot false-trigger.
+            state->had_active_playback = false;
+        }
+    }
+
+    bool chop_triggered = false;
+    if (dropout_delta >= EQ_TAP_DESYNC_CHOP_FAST_DROPOUTS) {
+        chop_triggered = true;
+    } else if (dropout_delta >= EQ_TAP_DESYNC_CHOP_DROPOUTS_PER_TICK) {
+        ++state->chop_ticks;
+        if (state->chop_ticks >= EQ_TAP_DESYNC_CHOP_TICKS) {
+            chop_triggered = true;
+        }
+    } else {
+        state->chop_ticks = 0;
+    }
+
+    const bool sparse_triggered =
+        state->window_count >= EQ_TAP_DESYNC_MIN_TICKS &&
+        win_cb > 0 &&
+        win_nz > 0 &&
+        (static_cast<double>(win_nz) / static_cast<double>(win_cb)) < EQ_TAP_DESYNC_MAX_NONZERO_RATIO &&
+        win_dropouts >= EQ_TAP_DESYNC_MIN_DROPOUTS;
+
+    if (chop_triggered || abrupt_silence_triggered || sparse_triggered) {
+        std::memset(state->window, 0, sizeof(state->window));
+        state->window_head = 0;
+        state->window_count = 0;
+        state->chop_ticks = 0;
+        state->abrupt_silence_ticks = 0;
+        state->had_active_playback = false;
+        state->abrupt_silence_armed = false;
+        if (chop_triggered) {
+            state->last_trigger = EQ_TAP_DESYNC_TRIGGER_CHOP;
+        } else if (abrupt_silence_triggered) {
+            state->last_trigger = EQ_TAP_DESYNC_TRIGGER_ABRUPT_SILENCE;
+        } else {
+            state->last_trigger = EQ_TAP_DESYNC_TRIGGER_SPARSE;
+        }
+        if (state->retries < EQ_TAP_DESYNC_MAX_RETRIES) {
+            ++state->retries;
+            return EQ_TAP_DESYNC_ACTION_RECOVER;
+        }
+        if (!state->exhausted_reported) {
+            state->exhausted_reported = true;
+            return EQ_TAP_DESYNC_ACTION_EXHAUSTED;
+        }
+    }
+
+    return EQ_TAP_DESYNC_ACTION_NONE;
+}
+
+void eq_overload_watch_reset(EqOverloadWatchPolicy* state) {
+    if (!state) return;
+    std::memset(state, 0, sizeof(*state));
+}
+
+void eq_overload_watch_disarm(EqOverloadWatchPolicy* state) {
+    if (!state) return;
+    state->armed = false;
+    state->elapsed_ticks = 0;
+    state->silent_ticks = 0;
+    state->chop_ticks = 0;
+    state->healthy_ticks = 0;
+}
+
+void eq_overload_watch_on_session_live(
+    EqOverloadWatchPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts
+) {
+    if (!state) return;
+    eq_overload_watch_disarm(state);
+    state->has_baseline = true;
+    state->last_trigger_was_chop = false;
+    state->reset_healthy_ticks = 0;
+    state->last_callbacks = callbacks;
+    state->last_nonzero_callbacks = nonzero_callbacks;
+    state->last_abrupt_zero_dropouts = abrupt_zero_dropouts;
+}
+
+bool eq_overload_watch_on_overload(
+    EqOverloadWatchPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts,
+    bool had_recent_signal
+) {
+    if (!state) return false;
+    if (state->armed) {
+        state->elapsed_ticks = 0;
+        state->healthy_ticks = 0;
+        return true;
+    }
+    if (!had_recent_signal || state->exhausted_reported) {
+        return false;
+    }
+    state->armed = true;
+    state->has_baseline = true;
+    state->last_trigger_was_chop = false;
+    state->elapsed_ticks = 0;
+    state->silent_ticks = 0;
+    state->chop_ticks = 0;
+    state->healthy_ticks = 0;
+    state->last_callbacks = callbacks;
+    state->last_nonzero_callbacks = nonzero_callbacks;
+    state->last_abrupt_zero_dropouts = abrupt_zero_dropouts;
+    return true;
+}
+
+EqOverloadWatchAction eq_overload_watch_evaluate(
+    EqOverloadWatchPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts,
+    bool other_process_playing
+) {
+    if (!state || !state->armed) return EQ_OVERLOAD_WATCH_ACTION_NONE;
+
+    const uint64_t cb_delta =
+        state->has_baseline && callbacks >= state->last_callbacks ? (callbacks - state->last_callbacks) : 0;
+    const uint64_t raw_nz_delta =
+        state->has_baseline && nonzero_callbacks >= state->last_nonzero_callbacks
+            ? (nonzero_callbacks - state->last_nonzero_callbacks)
+            : 0;
+    const uint64_t nz_delta = std::min(raw_nz_delta, cb_delta);
+    const uint64_t dropout_delta =
+        state->has_baseline && abrupt_zero_dropouts >= state->last_abrupt_zero_dropouts
+            ? (abrupt_zero_dropouts - state->last_abrupt_zero_dropouts)
+            : 0;
+
+    state->has_baseline = true;
+    state->last_callbacks = callbacks;
+    state->last_nonzero_callbacks = nonzero_callbacks;
+    state->last_abrupt_zero_dropouts = abrupt_zero_dropouts;
+
+    if (!other_process_playing) {
+        eq_overload_watch_disarm(state);
+        return EQ_OVERLOAD_WATCH_ACTION_NONE;
+    }
+
+    ++state->elapsed_ticks;
+
+    if (cb_delta == 0) {
+        state->silent_ticks = 0;
+        state->chop_ticks = 0;
+        state->healthy_ticks = 0;
+        if (state->elapsed_ticks >= EQ_OVERLOAD_WATCH_WINDOW_TICKS) {
+            eq_overload_watch_disarm(state);
+        }
+        return EQ_OVERLOAD_WATCH_ACTION_NONE;
+    }
+
+    auto trigger = [&](bool was_chop) -> EqOverloadWatchAction {
+        eq_overload_watch_disarm(state);
+        state->last_trigger_was_chop = was_chop;
+        state->reset_healthy_ticks = 0;
+        if (state->retries < EQ_OVERLOAD_WATCH_MAX_RETRIES) {
+            ++state->retries;
+            return EQ_OVERLOAD_WATCH_ACTION_RECOVER;
+        }
+        if (!state->exhausted_reported) {
+            state->exhausted_reported = true;
+            return EQ_OVERLOAD_WATCH_ACTION_EXHAUSTED;
+        }
+        return EQ_OVERLOAD_WATCH_ACTION_NONE;
+    };
+
+    if (dropout_delta >= EQ_OVERLOAD_WATCH_CHOP_FAST_DROPOUTS) {
+        return trigger(true);
+    }
+
+    if (dropout_delta >= EQ_OVERLOAD_WATCH_CHOP_DROPOUTS) {
+        state->healthy_ticks = 0;
+        state->silent_ticks = 0;
+        ++state->chop_ticks;
+        if (state->chop_ticks >= EQ_OVERLOAD_WATCH_CHOP_TICKS) {
+            return trigger(true);
+        }
+    } else {
+        state->chop_ticks = 0;
+        if (nz_delta == 0) {
+            state->healthy_ticks = 0;
+            ++state->silent_ticks;
+            if (state->silent_ticks >= EQ_OVERLOAD_WATCH_SILENT_TICKS) {
+                return trigger(false);
+            }
+        } else {
+            state->silent_ticks = 0;
+            const double tick_nz_ratio = static_cast<double>(nz_delta) / static_cast<double>(cb_delta);
+            if (tick_nz_ratio >= EQ_OVERLOAD_WATCH_HEALTHY_RATIO &&
+                dropout_delta <= EQ_OVERLOAD_WATCH_HEALTHY_MAX_DROPOUTS) {
+                ++state->healthy_ticks;
+                if (state->healthy_ticks >= EQ_OVERLOAD_WATCH_HEALTHY_TICKS) {
+                    eq_overload_watch_disarm(state);
+                    state->retries = 0;
+                    state->exhausted_reported = false;
+                    state->reset_healthy_ticks = 0;
+                    return EQ_OVERLOAD_WATCH_ACTION_NONE;
+                }
+            } else {
+                state->healthy_ticks = 0;
+            }
+        }
+    }
+
+    if (state->elapsed_ticks >= EQ_OVERLOAD_WATCH_WINDOW_TICKS) {
+        eq_overload_watch_disarm(state);
+    }
+    return EQ_OVERLOAD_WATCH_ACTION_NONE;
+}
+
+void eq_overload_watch_observe_playback(
+    EqOverloadWatchPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts,
+    bool other_process_playing
+) {
+    if (!state || state->armed) return;
+    if (!state->has_baseline) {
+        state->has_baseline = true;
+        state->last_callbacks = callbacks;
+        state->last_nonzero_callbacks = nonzero_callbacks;
+        state->last_abrupt_zero_dropouts = abrupt_zero_dropouts;
+        state->reset_healthy_ticks = 0;
+        return;
+    }
+
+    const uint64_t cb_delta = callbacks >= state->last_callbacks ? (callbacks - state->last_callbacks) : 0;
+    const uint64_t raw_nz_delta =
+        nonzero_callbacks >= state->last_nonzero_callbacks ? (nonzero_callbacks - state->last_nonzero_callbacks) : 0;
+    const uint64_t nz_delta = std::min(raw_nz_delta, cb_delta);
+    const uint64_t dropout_delta =
+        abrupt_zero_dropouts >= state->last_abrupt_zero_dropouts
+            ? (abrupt_zero_dropouts - state->last_abrupt_zero_dropouts)
+            : 0;
+
+    state->last_callbacks = callbacks;
+    state->last_nonzero_callbacks = nonzero_callbacks;
+    state->last_abrupt_zero_dropouts = abrupt_zero_dropouts;
+
+    if (!other_process_playing || cb_delta == 0) {
+        state->reset_healthy_ticks = 0;
+        return;
+    }
+
+    const double tick_nz_ratio = static_cast<double>(nz_delta) / static_cast<double>(cb_delta);
+    if (tick_nz_ratio >= EQ_OVERLOAD_WATCH_HEALTHY_RATIO &&
+        dropout_delta <= EQ_OVERLOAD_WATCH_HEALTHY_MAX_DROPOUTS) {
+        ++state->reset_healthy_ticks;
+        if (state->reset_healthy_ticks >= EQ_OVERLOAD_WATCH_RESET_HEALTHY_TICKS) {
+            state->retries = 0;
+            state->exhausted_reported = false;
+            state->reset_healthy_ticks = EQ_OVERLOAD_WATCH_RESET_HEALTHY_TICKS;
+        }
+    } else {
+        state->reset_healthy_ticks = 0;
+    }
+}
+
 bool eq_process_is_duplex_voice_candidate(const EqProcessAudioActivity* activity) {
     if (!activity) return false;
+    // A VoiceProcessingIO unit (FaceTime/avconferenced, WhatsApp, Zoom, Teams, Discord) opens the
+    // output device as its echo-cancellation reference, so the target shows up in the process's
+    // input-scope device list next to the mic. Plain AUHAL apps (Hex dictation: mic capture plus an
+    // output-only feedback chime) never list an output-only speaker as an input, so requiring the
+    // reference keeps them in the tap. Verified on macOS 26.6 against the live HAL.
     return !activity->is_self && activity->process_object_id != 0 && activity->running_input &&
-           activity->running_output && activity->has_input_device && activity->outputs_to_target;
+           activity->running_output && activity->has_input_device && activity->outputs_to_target &&
+           activity->target_in_input_scope;
 }
 
 void eq_voice_exclusion_reset(EqVoiceExclusionPolicy* state) {
@@ -2183,6 +3019,27 @@ void sortUniqueBounded(const uint32_t* src, size_t src_count, uint32_t* dst, uin
 }
 
 }  // namespace
+
+EqTapExclusionUpdate eq_tap_exclusion_update_strategy(
+    bool tap_live,
+    bool in_place_rejected_this_session,
+    const uint32_t* applied_ids,
+    size_t applied_count,
+    const uint32_t* desired_ids,
+    size_t desired_count
+) {
+    uint32_t applied[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+    uint32_t desired[EQ_MAX_EXCLUDED_VOICE_PROCESSES]{};
+    uint32_t applied_n = 0;
+    uint32_t desired_n = 0;
+    sortUniqueBounded(applied_ids, applied_count, applied, applied_n, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+    sortUniqueBounded(desired_ids, desired_count, desired, desired_n, EQ_MAX_EXCLUDED_VOICE_PROCESSES);
+    if (applied_n == desired_n && std::equal(applied, applied + applied_n, desired)) {
+        return EQ_TAP_EXCLUSION_UPDATE_NONE;
+    }
+    if (!tap_live || in_place_rejected_this_session) return EQ_TAP_EXCLUSION_UPDATE_REBUILD;
+    return EQ_TAP_EXCLUSION_UPDATE_IN_PLACE;
+}
 
 void eq_voice_exclusion_mark_applied(
     EqVoiceExclusionPolicy* state,

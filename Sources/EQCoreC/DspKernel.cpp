@@ -377,6 +377,7 @@ void DspKernel::adoptPublishedTargets() noexcept [[clang::nonblocking]] {
         ceiling_mix_ = target_.ceiling;
         clearFilterState();
         clearAnalyzerState();
+        clearAbruptZeroState();
         seen_analyzer_epoch_ = analyzer_reset_epoch_.load(std::memory_order_acquire);
         solveBands();
     } else {
@@ -542,7 +543,14 @@ void DspKernel::filterFrame(const double (&in)[kChannels], double (&out)[kChanne
     }
 }
 
-void DspKernel::render(
+void DspKernel::clearAbruptZeroState() noexcept [[clang::nonblocking]] {
+    had_loud_sample_ = false;
+    quiet_frames_ = 0;
+    zero_run_frames_ = 0;
+    zero_run_counted_ = false;
+}
+
+EqDspBlockStats DspKernel::render(
     const float* in_l,
     const float* in_r,
     float* out_l,
@@ -555,11 +563,38 @@ void DspKernel::render(
 
     float input_peak = 0.0f;
     float output_peak = 0.0f;
+    uint32_t abrupt_zero_dropouts = 0;
     bool ceiling_engaged = false;
 
     for (uint32_t frame = 0; frame < frames; ++frame) {
         const size_t index = frame * stride;
         const double dry[kChannels] = {finiteOrSilence(in_l[index]), finiteOrSilence(in_r[index])};
+        const float frame_peak = __builtin_fmaxf(
+            __builtin_fabsf(static_cast<float>(dry[0])),
+            __builtin_fabsf(static_cast<float>(dry[1]))
+        );
+        input_peak = __builtin_fmaxf(input_peak, frame_peak);
+
+        if (frame_peak == 0.0f) {
+            if (had_loud_sample_ && !zero_run_counted_) {
+                if (++zero_run_frames_ >= EQ_ABRUPT_ZERO_MIN_RUN_FRAMES) {
+                    ++abrupt_zero_dropouts;
+                    zero_run_counted_ = true;
+                    had_loud_sample_ = false;
+                }
+            }
+        } else {
+            zero_run_frames_ = 0;
+            zero_run_counted_ = false;
+            if (frame_peak >= EQ_ABRUPT_ZERO_THRESHOLD) {
+                had_loud_sample_ = true;
+                quiet_frames_ = 0;
+            } else if (had_loud_sample_) {
+                if (++quiet_frames_ >= EQ_ABRUPT_ZERO_QUIET_DECAY_FRAMES) {
+                    had_loud_sample_ = false;
+                }
+            }
+        }
 
         if (ramp_position_ < ramp_length_) advanceRamp();
         wet_mix_ = approach(wet_mix_, target_.wet, target_.fade_step);
@@ -587,7 +622,6 @@ void DspKernel::render(
                 ? dry[channel]
                 : (wet_mix_ == 1.0 ? processed : dry[channel] + wet_mix_ * (processed - dry[channel]));
             result[channel] = static_cast<float>(sample);
-            input_peak = __builtin_fmaxf(input_peak, __builtin_fabsf(static_cast<float>(dry[channel])));
             output_peak = __builtin_fmaxf(output_peak, __builtin_fabsf(result[channel]));
         }
         out_l[index] = result[0];
@@ -606,22 +640,23 @@ void DspKernel::render(
     if (band_metering_enabled_.load(std::memory_order_relaxed)) {
         analyzeBlock(out_l, out_r, stride, frames);
     }
+    return {input_peak, abrupt_zero_dropouts};
 }
 
-void DspKernel::processInterleaved(const float* in_lr, float* out_lr, uint32_t frames) noexcept [[clang::nonblocking]] {
-    if (!in_lr || !out_lr) return;
-    render(in_lr, in_lr + 1, out_lr, out_lr + 1, kChannels, frames);
+EqDspBlockStats DspKernel::processInterleaved(const float* in_lr, float* out_lr, uint32_t frames) noexcept [[clang::nonblocking]] {
+    if (!in_lr || !out_lr) return {};
+    return render(in_lr, in_lr + 1, out_lr, out_lr + 1, kChannels, frames);
 }
 
-void DspKernel::processPlanar(
+EqDspBlockStats DspKernel::processPlanar(
     const float* in_l,
     const float* in_r,
     float* out_l,
     float* out_r,
     uint32_t frames
 ) noexcept [[clang::nonblocking]] {
-    if (!in_l || !in_r || !out_l || !out_r) return;
-    render(in_l, in_r, out_l, out_r, 1, frames);
+    if (!in_l || !in_r || !out_l || !out_r) return {};
+    return render(in_l, in_r, out_l, out_r, 1, frames);
 }
 
 float DspKernel::effectivePreampDb() const noexcept {
@@ -725,6 +760,15 @@ void eq_dsp_process_interleaved(EqDsp* dsp, const float* in_lr, float* out_lr, u
     if (dsp) dsp->processInterleaved(in_lr, out_lr, frames);
 }
 
+EqDspBlockStats eq_dsp_process_interleaved_stats(
+    EqDsp* dsp,
+    const float* in_lr,
+    float* out_lr,
+    uint32_t frames
+) {
+    return dsp ? dsp->processInterleaved(in_lr, out_lr, frames) : EqDspBlockStats{};
+}
+
 void eq_dsp_process_planar(
     EqDsp* dsp,
     const float* in_l,
@@ -734,6 +778,17 @@ void eq_dsp_process_planar(
     uint32_t frames
 ) {
     if (dsp) dsp->processPlanar(in_l, in_r, out_l, out_r, frames);
+}
+
+EqDspBlockStats eq_dsp_process_planar_stats(
+    EqDsp* dsp,
+    const float* in_l,
+    const float* in_r,
+    float* out_l,
+    float* out_r,
+    uint32_t frames
+) {
+    return dsp ? dsp->processPlanar(in_l, in_r, out_l, out_r, frames) : EqDspBlockStats{};
 }
 
 float eq_dsp_get_effective_preamp_db(const EqDsp* dsp) {

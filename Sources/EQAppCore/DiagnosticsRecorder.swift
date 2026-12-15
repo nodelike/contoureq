@@ -21,6 +21,16 @@ public enum EngineEventKind: String, Codable, Equatable, Sendable {
     case wake
     case error
     case voiceExclusionChanged = "voice_exclusion_changed"
+    case tapDesyncRecovery = "tap_desync_recovery"
+    case tapDesyncExhausted = "tap_desync_exhausted"
+    case voiceExclusionInPlace = "voice_exclusion_in_place"
+    case voiceExclusionInPlaceFailed = "voice_exclusion_in_place_failed"
+    case overloadSilentRecovery = "overload_silent_recovery"
+    case overloadSilentExhausted = "overload_silent_exhausted"
+    case overloadChopRecovery = "overload_chop_recovery"
+    case overloadChopExhausted = "overload_chop_exhausted"
+    case midSessionSilentRecovery = "mid_session_silent_recovery"
+    case overloadRecovery = "overload_recovery"
 
     public init(_ cKind: EqEngineEventKind) {
         switch cKind {
@@ -39,6 +49,16 @@ public enum EngineEventKind: String, Codable, Equatable, Sendable {
         case EQ_EVENT_SLEEP: self = .sleep
         case EQ_EVENT_WAKE: self = .wake
         case EQ_EVENT_VOICE_EXCLUSION_CHANGED: self = .voiceExclusionChanged
+        case EQ_EVENT_TAP_DESYNC_RECOVERY: self = .tapDesyncRecovery
+        case EQ_EVENT_TAP_DESYNC_EXHAUSTED: self = .tapDesyncExhausted
+        case EQ_EVENT_VOICE_EXCLUSION_IN_PLACE: self = .voiceExclusionInPlace
+        case EQ_EVENT_VOICE_EXCLUSION_IN_PLACE_FAILED: self = .voiceExclusionInPlaceFailed
+        case EQ_EVENT_OVERLOAD_SILENT_RECOVERY: self = .overloadSilentRecovery
+        case EQ_EVENT_OVERLOAD_SILENT_EXHAUSTED: self = .overloadSilentExhausted
+        case EQ_EVENT_OVERLOAD_CHOP_RECOVERY: self = .overloadChopRecovery
+        case EQ_EVENT_OVERLOAD_CHOP_EXHAUSTED: self = .overloadChopExhausted
+        case EQ_EVENT_MID_SESSION_SILENT_RECOVERY: self = .midSessionSilentRecovery
+        case EQ_EVENT_OVERLOAD_RECOVERY: self = .overloadRecovery
         default: self = .error
         }
     }
@@ -133,9 +153,11 @@ public struct DiagnosticStateSnapshot: Codable, Equatable, Sendable {
     public struct HealthInfo: Codable, Equatable, Sendable {
         public let callbacks: UInt64
         public let nonzeroCallbacks: UInt64
+        public let abruptZeroDropouts: UInt64
         public let overloadCount: UInt64
         public let recoveryCount: UInt64
         public let silentRecoveryCount: UInt64
+        public let desyncRecoveryCount: UInt64
         public let signalActive: Bool
         public let inputPeakDb: Float
         public let outputPeakDb: Float
@@ -146,9 +168,11 @@ public struct DiagnosticStateSnapshot: Codable, Equatable, Sendable {
         enum CodingKeys: String, CodingKey {
             case callbacks
             case nonzeroCallbacks
+            case abruptZeroDropouts
             case overloadCount
             case recoveryCount
             case silentRecoveryCount
+            case desyncRecoveryCount
             case signalActive
             case inputPeakDb
             case outputPeakDb
@@ -160,9 +184,11 @@ public struct DiagnosticStateSnapshot: Codable, Equatable, Sendable {
         public init(
             callbacks: UInt64,
             nonzeroCallbacks: UInt64,
+            abruptZeroDropouts: UInt64 = 0,
             overloadCount: UInt64,
             recoveryCount: UInt64,
             silentRecoveryCount: UInt64,
+            desyncRecoveryCount: UInt64 = 0,
             signalActive: Bool,
             inputPeakDb: Float,
             outputPeakDb: Float,
@@ -172,9 +198,11 @@ public struct DiagnosticStateSnapshot: Codable, Equatable, Sendable {
         ) {
             self.callbacks = callbacks
             self.nonzeroCallbacks = nonzeroCallbacks
+            self.abruptZeroDropouts = abruptZeroDropouts
             self.overloadCount = overloadCount
             self.recoveryCount = recoveryCount
             self.silentRecoveryCount = silentRecoveryCount
+            self.desyncRecoveryCount = desyncRecoveryCount
             self.signalActive = signalActive
             self.inputPeakDb = inputPeakDb.isFinite ? inputPeakDb : EngineTelemetry.silenceDb
             self.outputPeakDb = outputPeakDb.isFinite ? outputPeakDb : EngineTelemetry.silenceDb
@@ -187,9 +215,11 @@ public struct DiagnosticStateSnapshot: Codable, Equatable, Sendable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             callbacks = try c.decode(UInt64.self, forKey: .callbacks)
             nonzeroCallbacks = try c.decode(UInt64.self, forKey: .nonzeroCallbacks)
+            abruptZeroDropouts = try c.decodeIfPresent(UInt64.self, forKey: .abruptZeroDropouts) ?? 0
             overloadCount = try c.decode(UInt64.self, forKey: .overloadCount)
             recoveryCount = try c.decode(UInt64.self, forKey: .recoveryCount)
             silentRecoveryCount = try c.decode(UInt64.self, forKey: .silentRecoveryCount)
+            desyncRecoveryCount = try c.decodeIfPresent(UInt64.self, forKey: .desyncRecoveryCount) ?? 0
             signalActive = try c.decode(Bool.self, forKey: .signalActive)
             let inDb = try c.decode(Float.self, forKey: .inputPeakDb)
             let outDb = try c.decode(Float.self, forKey: .outputPeakDb)
@@ -269,6 +299,56 @@ public enum DiagnosticsTimestamp {
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
         return plain.date(from: string)
+    }
+}
+
+/// Parses `--window` durations (e.g. `30s`, `5m`, `1h`, `2d`) and filters flight-recorder events.
+public enum DiagnosticsWindow {
+    public static func parseDuration(_ raw: String) -> TimeInterval? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+
+        let multiplier: Double
+        let numericPart: Substring
+        switch trimmed.last {
+        case "s":
+            multiplier = 1
+            numericPart = trimmed.dropLast()
+        case "m":
+            multiplier = 60
+            numericPart = trimmed.dropLast()
+        case "h":
+            multiplier = 3_600
+            numericPart = trimmed.dropLast()
+        case "d":
+            multiplier = 86_400
+            numericPart = trimmed.dropLast()
+        default:
+            multiplier = 1
+            numericPart = trimmed[...]
+        }
+
+        guard !numericPart.isEmpty,
+              let value = Double(numericPart),
+              value.isFinite,
+              value > 0
+        else {
+            return nil
+        }
+        return value * multiplier
+    }
+
+    public static func filter(
+        _ events: [DiagnosticEvent],
+        window: String,
+        referenceDate: Date = Date()
+    ) -> [DiagnosticEvent] {
+        guard let seconds = parseDuration(window) else { return events }
+        let cutoff = referenceDate.addingTimeInterval(-seconds)
+        return events.filter { event in
+            guard let date = DiagnosticsTimestamp.parse(event.timestamp) else { return false }
+            return date >= cutoff
+        }
     }
 }
 

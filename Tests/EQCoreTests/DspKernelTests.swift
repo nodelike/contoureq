@@ -921,4 +921,196 @@ final class DspKernelTests: XCTestCase {
         eq_engine_stop(engine)
         eq_engine_destroy(engine)
     }
+
+    func testSubBufferZeroRunDetectsBluetooth512FrameTear() {
+        // Exact 2026-12-16 03:00:57 IST Bluetooth SA-D40M2 failure signature:
+        // 512-frame buffers at 44100 Hz where each buffer has 365 frames of loud music
+        // followed by a 147-frame exact-zero phase tear (~86 callbacks/sec, 100% nonzero).
+        let sampleRate = 44_100.0
+        let frames = 512
+        let loudFrames = 365
+
+        guard let dspInterleaved = eq_dsp_create(sampleRate),
+              let dspPlanar = eq_dsp_create(sampleRate)
+        else {
+            XCTFail("eq_dsp_create returned nil")
+            return
+        }
+        defer {
+            eq_dsp_destroy(dspInterleaved)
+            eq_dsp_destroy(dspPlanar)
+        }
+
+        var totalInterleavedDropouts: UInt32 = 0
+        var totalPlanarDropouts: UInt32 = 0
+        var phase = 0
+        let callbacksPerSecond = 86
+
+        for _ in 0..<callbacksPerSecond {
+            var inLR = [Float](repeating: 0, count: frames * 2)
+            var outLR = [Float](repeating: 0, count: frames * 2)
+            var inL = [Float](repeating: 0, count: frames)
+            var inR = [Float](repeating: 0, count: frames)
+            var outL = [Float](repeating: 0, count: frames)
+            var outR = [Float](repeating: 0, count: frames)
+
+            for i in 0..<loudFrames {
+                let s = 0.35 * sin(2.0 * Float.pi * 440.0 * Float(phase + i) / Float(sampleRate))
+                // Guarantee non-zero stereo frame on at least one channel (phase-offset R).
+                let r = 0.35 * cos(2.0 * Float.pi * 440.0 * Float(phase + i) / Float(sampleRate))
+                inLR[i * 2] = s
+                inLR[i * 2 + 1] = r
+                inL[i] = s
+                inR[i] = r
+            }
+            phase += loudFrames
+
+            let interStats = eq_dsp_process_interleaved_stats(dspInterleaved, inLR, &outLR, UInt32(frames))
+            let planarStats = eq_dsp_process_planar_stats(dspPlanar, inL, inR, &outL, &outR, UInt32(frames))
+
+            XCTAssertGreaterThan(interStats.input_peak, 0.3)
+            XCTAssertEqual(interStats.abrupt_zero_dropouts, 1)
+            XCTAssertGreaterThan(planarStats.input_peak, 0.3)
+            XCTAssertEqual(planarStats.abrupt_zero_dropouts, 1)
+
+            totalInterleavedDropouts += interStats.abrupt_zero_dropouts
+            totalPlanarDropouts += planarStats.abrupt_zero_dropouts
+        }
+
+        XCTAssertEqual(totalInterleavedDropouts, UInt32(callbacksPerSecond))
+        XCTAssertEqual(totalPlanarDropouts, UInt32(callbacksPerSecond))
+    }
+
+    func testSubBufferZeroRunMidBufferHoleAndZeroCrossingSplice() {
+        guard let dsp = eq_dsp_create(48_000) else {
+            XCTFail("eq_dsp_create returned nil")
+            return
+        }
+        defer { eq_dsp_destroy(dsp) }
+
+        let frames = 512
+        var inLR = [Float](repeating: 0, count: frames * 2)
+        var outLR = [Float](repeating: 0, count: frames * 2)
+
+        // Two distinct mid-buffer holes (>= 16 frames) separated by loud audio -> 2 dropouts.
+        // Plus one short 15-frame zero hole (< 16 frames) -> 0 dropouts.
+        for i in 0..<frames {
+            let inHole1 = i >= 64 && i < 80      // 16 exact zero frames
+            let inShortHole = i >= 160 && i < 175 // 15 exact zero frames (below threshold)
+            let inHole2 = i >= 256 && i < 290    // 34 exact zero frames
+            let sample: Float = (inHole1 || inShortHole || inHole2) ? 0.0 : 0.25
+            inLR[i * 2] = sample
+            inLR[i * 2 + 1] = sample
+        }
+        let midStats = eq_dsp_process_interleaved_stats(dsp, inLR, &outLR, UInt32(frames))
+        XCTAssertEqual(midStats.abrupt_zero_dropouts, 2)
+
+        // Hard cut landing right next to a zero-crossing (e.g., 10 quiet frames at 0.002f < 64
+        // between loud audio and the exact-zero tear) -> still detected 100% reliably.
+        eq_dsp_reset(dsp, 48_000)
+        inLR = [Float](repeating: 0, count: frames * 2)
+        for i in 0..<100 {
+            inLR[i * 2] = 0.25
+            inLR[i * 2 + 1] = 0.25
+        }
+        for i in 100..<110 {
+            inLR[i * 2] = 0.002
+            inLR[i * 2 + 1] = 0.002
+        }
+        // Remaining 402 frames are exact 0.0f.
+        let spliceStats = eq_dsp_process_interleaved_stats(dsp, inLR, &outLR, UInt32(frames))
+        XCTAssertEqual(spliceStats.abrupt_zero_dropouts, 1)
+    }
+
+    func testSubBufferZeroRunAcrossBufferBoundariesCountsOnce() {
+        guard let dsp = eq_dsp_create(48_000) else {
+            XCTFail("eq_dsp_create returned nil")
+            return
+        }
+        defer { eq_dsp_destroy(dsp) }
+
+        let blockFrames = 64
+        var outLR = [Float](repeating: 0, count: blockFrames * 2)
+        let loudBlock = [Float](repeating: 0.25, count: blockFrames * 2)
+        let zeroBlock = [Float](repeating: 0.0, count: blockFrames * 2)
+
+        // Loud block followed by 3x 64-frame zero blocks -> exactly 1 dropout total.
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, loudBlock, &outLR, UInt32(blockFrames)).abrupt_zero_dropouts, 0)
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, zeroBlock, &outLR, UInt32(blockFrames)).abrupt_zero_dropouts, 1)
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, zeroBlock, &outLR, UInt32(blockFrames)).abrupt_zero_dropouts, 0)
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, zeroBlock, &outLR, UInt32(blockFrames)).abrupt_zero_dropouts, 0)
+
+        // Quiet sub-threshold dither blip during silence does NOT re-arm false dropouts.
+        var ditherBlock = [Float](repeating: 0.0, count: blockFrames * 2)
+        ditherBlock[0] = 0.002
+        ditherBlock[1] = 0.002
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, ditherBlock, &outLR, UInt32(blockFrames)).abrupt_zero_dropouts, 0)
+
+        // Zero-run split across two buffers: 10 zeros at tail of block A + 6 zeros at head of block B -> 1 dropout on B.
+        eq_dsp_reset(dsp, 48_000)
+        var blockA = [Float](repeating: 0.25, count: blockFrames * 2)
+        for i in (blockFrames - 10)..<blockFrames {
+            blockA[i * 2] = 0.0
+            blockA[i * 2 + 1] = 0.0
+        }
+        var blockB = [Float](repeating: 0.25, count: blockFrames * 2)
+        for i in 0..<6 {
+            blockB[i * 2] = 0.0
+            blockB[i * 2 + 1] = 0.0
+        }
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, blockA, &outLR, UInt32(blockFrames)).abrupt_zero_dropouts, 0)
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, blockB, &outLR, UInt32(blockFrames)).abrupt_zero_dropouts, 1)
+    }
+
+    func testSubBufferZeroRunIgnoresSmoothFadeNormalMusicSilenceAndReset() {
+        guard let dsp = eq_dsp_create(48_000) else {
+            XCTFail("eq_dsp_create returned nil")
+            return
+        }
+        defer { eq_dsp_destroy(dsp) }
+
+        let frames = 512
+        var outLR = [Float](repeating: 0, count: frames * 2)
+
+        // 1. Continuous silence -> 0 dropouts.
+        let silence = [Float](repeating: 0.0, count: frames * 2)
+        for _ in 0..<5 {
+            XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, silence, &outLR, UInt32(frames)).abrupt_zero_dropouts, 0)
+        }
+
+        // 2. Normal music / stereo sine wave crossing zero repeatedly -> 0 dropouts.
+        var sine = [Float](repeating: 0.0, count: frames * 2)
+        for block in 0..<10 {
+            for i in 0..<frames {
+                let n = block * frames + i
+                // Exact 0.0f hits at phase = 0, pi, 2pi (1 sample wide, never >= 16 consecutive).
+                let s = 0.5 * sin(2.0 * Float.pi * 1000.0 * Float(n) / 48_000.0)
+                sine[i * 2] = s
+                sine[i * 2 + 1] = s
+            }
+            XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, sine, &outLR, UInt32(frames)).abrupt_zero_dropouts, 0)
+        }
+
+        // 3. Smooth fade-out spending >= 64 frames below 0.01f before hitting exact 0.0f -> 0 dropouts.
+        eq_dsp_reset(dsp, 48_000)
+        var fade = [Float](repeating: 0.0, count: frames * 2)
+        for i in 0..<128 {
+            fade[i * 2] = 0.3
+            fade[i * 2 + 1] = 0.3
+        }
+        // 80 frames decaying smoothly from 0.009f down to 0.0005f (> 64 quiet frames).
+        for i in 0..<80 {
+            let amp = 0.009 * (1.0 - Float(i) / 85.0)
+            fade[(128 + i) * 2] = amp
+            fade[(128 + i) * 2 + 1] = amp
+        }
+        // Remaining 304 frames are exact 0.0f.
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, fade, &outLR, UInt32(frames)).abrupt_zero_dropouts, 0)
+
+        // 4. eq_dsp_reset clears had_loud_sample so post-reset silence does not fire a dropout.
+        let loud = [Float](repeating: 0.4, count: frames * 2)
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, loud, &outLR, UInt32(frames)).abrupt_zero_dropouts, 0)
+        eq_dsp_reset(dsp, 48_000)
+        XCTAssertEqual(eq_dsp_process_interleaved_stats(dsp, silence, &outLR, UInt32(frames)).abrupt_zero_dropouts, 0)
+    }
 }

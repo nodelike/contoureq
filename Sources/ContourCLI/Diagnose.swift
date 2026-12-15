@@ -127,6 +127,8 @@ enum DiagnosticRunner {
             process: processSnapshot,
             state: state,
             events: recentEvents,
+            window: window,
+            now: now,
             topology: topology,
             logs: unifiedLogs
         )
@@ -317,7 +319,8 @@ enum DiagnosticRunner {
                 running_input: runIn != 0,
                 running_output: runOut != 0,
                 has_input_device: !inDevices.isEmpty,
-                outputs_to_target: targetID != kAudioObjectUnknown && outDevices.contains(targetID)
+                outputs_to_target: targetID != kAudioObjectUnknown && outDevices.contains(targetID),
+                target_in_input_scope: targetID != kAudioObjectUnknown && inDevices.contains(targetID)
             )
             let isDuplexCandidate = eq_process_is_duplex_voice_candidate(&activity)
             if runOut != 0 || runIn != 0 || !outDevices.isEmpty || !inDevices.isEmpty {
@@ -489,6 +492,8 @@ enum DiagnosticRunner {
         process: ProcessSnapshot,
         state: DiagnosticStateSnapshot?,
         events: [DiagnosticEvent],
+        window: String,
+        now: Date,
         topology: CoreAudioTopology,
         logs: UnifiedLogSlice
     ) -> (HealthVerdict, [DiagnosticFinding]) {
@@ -587,30 +592,114 @@ enum DiagnosticRunner {
             }
         }
 
-        let recentExhausted = events.filter { $0.kind == .silentTapExhausted }
+        let windowedEvents = DiagnosticsWindow.filter(events, window: window, referenceDate: now)
+
+        let recentExhausted = windowedEvents.filter { $0.kind == .silentTapExhausted }
         if !recentExhausted.isEmpty {
             add(
                 "degraded",
                 "silent_tap_exhausted",
-                "Silent-tap recovery exhausted \(recentExhausted.count) time(s) in recent flight-recorder history."
+                "Silent-tap recovery exhausted \(recentExhausted.count) time(s) in the last \(window)."
             )
         }
 
-        let recentBursts = events.filter { $0.kind == .overloadBurst }
+        let recentDesyncExhausted = windowedEvents.filter { $0.kind == .tapDesyncExhausted }
+        if !recentDesyncExhausted.isEmpty {
+            add(
+                "degraded",
+                "tap_desync_exhausted",
+                "Tap-desync recovery exhausted \(recentDesyncExhausted.count) time(s) in the last \(window)."
+            )
+        }
+
+        let recentOverloadSilentExhausted = windowedEvents.filter { $0.kind == .overloadSilentExhausted }
+        if !recentOverloadSilentExhausted.isEmpty {
+            add(
+                "degraded",
+                "overload_silent_exhausted",
+                "Post-overload silent-tap recovery exhausted \(recentOverloadSilentExhausted.count) time(s) in the last \(window)."
+            )
+        }
+
+        let recentOverloadChopExhausted = windowedEvents.filter { $0.kind == .overloadChopExhausted }
+        if !recentOverloadChopExhausted.isEmpty {
+            add(
+                "degraded",
+                "overload_chop_exhausted",
+                "Post-overload tap-chopping recovery exhausted \(recentOverloadChopExhausted.count) time(s) in the last \(window)."
+            )
+        }
+
+        let recentBursts = windowedEvents.filter { $0.kind == .overloadBurst }
         if !recentBursts.isEmpty {
             add(
                 "warn",
                 "recent_overload_burst",
-                "Recorded \(recentBursts.count) overload burst event(s) in recent flight-recorder history."
+                "Recorded \(recentBursts.count) overload burst event(s) in the last \(window)."
             )
         }
 
-        let recentSilentRecoveries = events.filter { $0.kind == .silentTapRecovery }
+        let recentOverloadRecoveries = windowedEvents.filter { $0.kind == .overloadRecovery }
+        if !recentOverloadRecoveries.isEmpty {
+            add(
+                "warn",
+                "recent_overload_recovery",
+                "Triggered \(recentOverloadRecoveries.count) automatic active-playback overload recovery rebuild(s) in the last \(window)."
+            )
+        }
+
+        let recentSilentRecoveries = windowedEvents.filter { $0.kind == .silentTapRecovery }
         if !recentSilentRecoveries.isEmpty {
             add(
                 "warn",
                 "recent_silent_tap_recovery",
-                "Triggered \(recentSilentRecoveries.count) automatic silent-tap recovery rebuild(s)."
+                "Triggered \(recentSilentRecoveries.count) automatic silent-tap recovery rebuild(s) in the last \(window)."
+            )
+        }
+
+        let recentDesyncRecoveries = windowedEvents.filter { $0.kind == .tapDesyncRecovery }
+        if !recentDesyncRecoveries.isEmpty {
+            add(
+                "warn",
+                "recent_tap_desync_recovery",
+                "Triggered \(recentDesyncRecoveries.count) automatic tap-desync recovery rebuild(s) in the last \(window)."
+            )
+        }
+
+        let recentOverloadSilentRecoveries = windowedEvents.filter { $0.kind == .overloadSilentRecovery }
+        if !recentOverloadSilentRecoveries.isEmpty {
+            add(
+                "warn",
+                "recent_overload_silent_recovery",
+                "Triggered \(recentOverloadSilentRecoveries.count) automatic post-overload silent-tap recovery rebuild(s) in the last \(window)."
+            )
+        }
+
+        let recentOverloadChopRecoveries = windowedEvents.filter { $0.kind == .overloadChopRecovery }
+        if !recentOverloadChopRecoveries.isEmpty {
+            add(
+                "warn",
+                "recent_overload_chop_recovery",
+                "Triggered \(recentOverloadChopRecoveries.count) automatic post-overload tap-chopping recovery rebuild(s) in the last \(window)."
+            )
+        }
+
+        let recentMidSessionSilentRecoveries = windowedEvents.filter { $0.kind == .midSessionSilentRecovery }
+        if !recentMidSessionSilentRecoveries.isEmpty {
+            add(
+                "warn",
+                "recent_mid_session_silent_recovery",
+                "Triggered \(recentMidSessionSilentRecoveries.count) automatic mid-session silent-tap recovery rebuild(s) in the last \(window)."
+            )
+        }
+
+        let recentInPlaceRejected = windowedEvents.filter { $0.kind == .voiceExclusionInPlaceFailed }
+        if !recentInPlaceRejected.isEmpty {
+            add(
+                "warn",
+                "voice_exclusion_in_place_rejected",
+                "Core Audio rejected \(recentInPlaceRejected.count) in-place tap exclusion update(s) in the last \(window); "
+                    + "the tap was rebuilt instead (brief un-EQ'd gap)."
             )
         }
 
@@ -687,8 +776,10 @@ enum DiagnosticRunner {
             )
             lines.append(
                 "  Health: cb=\(state.health.callbacks) nonzero=\(state.health.nonzeroCallbacks) "
+                + "dropouts=\(state.health.abruptZeroDropouts) "
                 + "overloads=\(state.health.overloadCount) recoveries=\(state.health.recoveryCount) "
                 + "silentRecoveries=\(state.health.silentRecoveryCount) "
+                + "desyncRecoveries=\(state.health.desyncRecoveryCount) "
                 + "excludedVoice=\(state.health.excludedVoiceProcessCount)"
                 + (state.health.excludedVoiceProcesses.isEmpty ? "" : " (\(state.health.excludedVoiceProcesses))")
             )

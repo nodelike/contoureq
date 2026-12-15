@@ -148,6 +148,10 @@ final class DiagnosticsRecorderTests: XCTestCase {
 
     func testVoiceExclusionEventAndHealthFieldsRoundTripAndLegacyDecode() throws {
         XCTAssertEqual(EngineEventKind(EQ_EVENT_VOICE_EXCLUSION_CHANGED), .voiceExclusionChanged)
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_VOICE_EXCLUSION_IN_PLACE), .voiceExclusionInPlace)
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_VOICE_EXCLUSION_IN_PLACE_FAILED), .voiceExclusionInPlaceFailed)
+        XCTAssertEqual(EngineEventKind.voiceExclusionInPlace.rawValue, "voice_exclusion_in_place")
+        XCTAssertEqual(EngineEventKind.voiceExclusionInPlaceFailed.rawValue, "voice_exclusion_in_place_failed")
         XCTAssertEqual(EngineEventKind.voiceExclusionChanged.rawValue, "voice_exclusion_changed")
 
         let recorder = DiagnosticsRecorder(directoryURL: tempDir)
@@ -223,5 +227,229 @@ final class DiagnosticsRecorderTests: XCTestCase {
         let legacyDecoded = try JSONDecoder().decode(DiagnosticStateSnapshot.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(legacyDecoded.health.excludedVoiceProcessCount, 0)
         XCTAssertEqual(legacyDecoded.health.excludedVoiceProcesses, "")
+        XCTAssertEqual(legacyDecoded.health.abruptZeroDropouts, 0)
+        XCTAssertEqual(legacyDecoded.health.desyncRecoveryCount, 0)
+    }
+
+    func testTapDesyncEventsAndHealthMetricsRoundTrip() throws {
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_TAP_DESYNC_RECOVERY), .tapDesyncRecovery)
+        XCTAssertEqual(EngineEventKind.tapDesyncRecovery.rawValue, "tap_desync_recovery")
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_TAP_DESYNC_EXHAUSTED), .tapDesyncExhausted)
+        XCTAssertEqual(EngineEventKind.tapDesyncExhausted.rawValue, "tap_desync_exhausted")
+
+        let recorder = DiagnosticsRecorder(directoryURL: tempDir)
+        let snapshot = DiagnosticStateSnapshot(
+            pid: 5151,
+            appVersion: "0.2.0",
+            updatedAt: "2026-12-14T23:00:00.000Z",
+            status: "running",
+            lastError: "",
+            device: .init(
+                uid: "bt-sa-d40m2",
+                name: "SA-D40M2",
+                connection: "bluetooth",
+                sampleRate: 44_100,
+                isVirtual: false
+            ),
+            latency: .init(
+                sampleRate: 44_100,
+                requestedBufferFrames: 64,
+                effectiveBufferFrames: 512,
+                outputMs: 236.1,
+                totalMs: 247.7
+            ),
+            health: .init(
+                callbacks: 10_000,
+                nonzeroCallbacks: 9_800,
+                abruptZeroDropouts: 7,
+                overloadCount: 0,
+                recoveryCount: 2,
+                silentRecoveryCount: 0,
+                desyncRecoveryCount: 2,
+                signalActive: true,
+                inputPeakDb: -14.2,
+                outputPeakDb: -15.0,
+                clippingPrevented: false
+            ),
+            profile: .init(
+                id: "flat",
+                name: "Flat",
+                headroomMode: "clean",
+                isBypassed: false,
+                effectivePreampDb: 0
+            )
+        )
+        recorder.writeState(snapshot)
+        recorder.recordEvent(sampleEvent(
+            index: 1,
+            kind: .tapDesyncRecovery,
+            detail: "Mid-session tap desync detected; recovery attempt 1/3"
+        ))
+        recorder.recordEvent(sampleEvent(
+            index: 2,
+            kind: .tapDesyncExhausted,
+            detail: "Tap desync recovery exhausted after 3 attempts"
+        ))
+        recorder.flush()
+
+        let decoded = try XCTUnwrap(DiagnosticsRecorder.readState(from: tempDir))
+        XCTAssertEqual(decoded.health.abruptZeroDropouts, 7)
+        XCTAssertEqual(decoded.health.desyncRecoveryCount, 2)
+        XCTAssertEqual(decoded.recentEvents.map(\.kind), [.tapDesyncRecovery, .tapDesyncExhausted])
+    }
+
+    func testDiagnosticsWindowDurationParsingAndEventFiltering() throws {
+        XCTAssertEqual(DiagnosticsWindow.parseDuration("30s"), 30)
+        XCTAssertEqual(DiagnosticsWindow.parseDuration("2m"), 120)
+        XCTAssertEqual(DiagnosticsWindow.parseDuration("1h"), 3_600)
+        XCTAssertEqual(DiagnosticsWindow.parseDuration("2d"), 172_800)
+        XCTAssertEqual(DiagnosticsWindow.parseDuration("45"), 45)
+        XCTAssertNil(DiagnosticsWindow.parseDuration(""))
+        XCTAssertNil(DiagnosticsWindow.parseDuration("0m"))
+        XCTAssertNil(DiagnosticsWindow.parseDuration("-5m"))
+        XCTAssertNil(DiagnosticsWindow.parseDuration("abc"))
+
+        let now = try XCTUnwrap(DiagnosticsTimestamp.parse("2026-12-14T23:30:00.000Z"))
+        let staleExhausted = DiagnosticEvent(
+            timestamp: "2026-12-14T23:10:00.000Z", // 20m old: outside 2m window
+            kind: .silentTapExhausted,
+            deviceUid: "bt-sa-d40m2",
+            bufferFrames: 512,
+            latencyMs: 247.7,
+            overloadCount: 0,
+            recoveryCount: 2,
+            detail: "historical exhaustion"
+        )
+        let staleDesync = DiagnosticEvent(
+            timestamp: "2026-12-14T23:27:59.000Z", // 2m01s old: just outside 2m window
+            kind: .tapDesyncExhausted,
+            deviceUid: "bt-sa-d40m2",
+            bufferFrames: 512,
+            latencyMs: 247.7,
+            overloadCount: 0,
+            recoveryCount: 3,
+            detail: "just outside window"
+        )
+        let boundaryEvent = DiagnosticEvent(
+            timestamp: "2026-12-14T23:28:00.000Z", // exactly 2m old: included
+            kind: .tapDesyncRecovery,
+            deviceUid: "bt-sa-d40m2",
+            bufferFrames: 512,
+            latencyMs: 247.7,
+            overloadCount: 0,
+            recoveryCount: 1,
+            detail: "boundary recovery"
+        )
+        let freshEvent = DiagnosticEvent(
+            timestamp: "2026-12-14T23:29:30.000Z", // 30s old: included
+            kind: .started,
+            deviceUid: "bt-sa-d40m2",
+            bufferFrames: 512,
+            latencyMs: 247.7,
+            overloadCount: 0,
+            recoveryCount: 0,
+            detail: "fresh start"
+        )
+
+        let all = [staleExhausted, staleDesync, boundaryEvent, freshEvent]
+        let filtered2m = DiagnosticsWindow.filter(all, window: "2m", referenceDate: now)
+        XCTAssertEqual(filtered2m.map(\.detail), ["boundary recovery", "fresh start"])
+        XCTAssertFalse(filtered2m.contains(where: { $0.kind == .silentTapExhausted || $0.kind == .tapDesyncExhausted }))
+
+        let filtered30m = DiagnosticsWindow.filter(all, window: "30m", referenceDate: now)
+        XCTAssertEqual(filtered30m.count, 4)
+    }
+
+    func testOverloadSilentRecoveryAndExhaustedEventMappingAndPersistence() throws {
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_OVERLOAD_SILENT_RECOVERY), .overloadSilentRecovery)
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_OVERLOAD_SILENT_EXHAUSTED), .overloadSilentExhausted)
+        XCTAssertEqual(EngineEventKind.overloadSilentRecovery.rawValue, "overload_silent_recovery")
+        XCTAssertEqual(EngineEventKind.overloadSilentExhausted.rawValue, "overload_silent_exhausted")
+
+        let recorder = DiagnosticsRecorder(directoryURL: tempDir)
+        recorder.recordEvent(sampleEvent(
+            index: 1,
+            kind: .overloadIgnored,
+            detail: "Overload blip ignored (1/3 in 2000 ms window); watching tap signal"
+        ))
+        recorder.recordEvent(sampleEvent(
+            index: 2,
+            kind: .overloadSilentRecovery,
+            detail: "Post-overload silent tap detected; recovery attempt 1/2"
+        ))
+        recorder.recordEvent(sampleEvent(
+            index: 3,
+            kind: .overloadSilentExhausted,
+            detail: "Post-overload silent tap recovery exhausted after 2 attempts"
+        ))
+        recorder.flush()
+
+        let events = DiagnosticsRecorder.readRecentEvents(limit: 10, from: tempDir)
+        XCTAssertEqual(
+            events.map(\.kind),
+            [.overloadIgnored, .overloadSilentRecovery, .overloadSilentExhausted]
+        )
+        XCTAssertTrue(events[0].detail.contains("watching tap signal"))
+        XCTAssertTrue(events[1].detail.contains("1/2"))
+        XCTAssertTrue(events[2].detail.contains("exhausted"))
+    }
+
+    func testOverloadChopRecoveryAndExhaustedEventMappingAndPersistence() throws {
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_OVERLOAD_CHOP_RECOVERY), .overloadChopRecovery)
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_OVERLOAD_CHOP_EXHAUSTED), .overloadChopExhausted)
+        XCTAssertEqual(EngineEventKind.overloadChopRecovery.rawValue, "overload_chop_recovery")
+        XCTAssertEqual(EngineEventKind.overloadChopExhausted.rawValue, "overload_chop_exhausted")
+
+        let recorder = DiagnosticsRecorder(directoryURL: tempDir)
+        recorder.recordEvent(sampleEvent(
+            index: 1,
+            kind: .overloadChopRecovery,
+            detail: "Post-overload tap chopping detected; recovery attempt 1/2 (dropouts=+94, total=96)"
+        ))
+        recorder.recordEvent(sampleEvent(
+            index: 2,
+            kind: .overloadChopExhausted,
+            detail: "Post-overload tap chopping recovery exhausted after 2 attempts; halting automatic retries until clean playback resumes (dropouts=+94, total=284)"
+        ))
+        recorder.flush()
+
+        let events = DiagnosticsRecorder.readRecentEvents(limit: 10, from: tempDir)
+        XCTAssertEqual(events.map(\.kind), [.overloadChopRecovery, .overloadChopExhausted])
+        XCTAssertTrue(events[0].detail.contains("dropouts=+94"))
+        XCTAssertTrue(events[1].detail.contains("exhausted"))
+    }
+
+    func testMidSessionSilentRecoveryEventMappingAndPersistence() throws {
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_MID_SESSION_SILENT_RECOVERY), .midSessionSilentRecovery)
+        XCTAssertEqual(EngineEventKind.midSessionSilentRecovery.rawValue, "mid_session_silent_recovery")
+
+        let recorder = DiagnosticsRecorder(directoryURL: tempDir)
+        recorder.recordEvent(sampleEvent(
+            index: 1,
+            kind: .midSessionSilentRecovery,
+            detail: "Mid-session abrupt silent tap detected; recovery attempt 1/3 (onset_dropouts=+1, silent_ticks=2, total=13)"
+        ))
+        recorder.flush()
+
+        let events = DiagnosticsRecorder.readRecentEvents(limit: 10, from: tempDir)
+        XCTAssertEqual(events.map(\.kind), [.midSessionSilentRecovery])
+        XCTAssertTrue(events[0].detail.contains("onset_dropouts=+1"))
+    }
+
+    func testOverloadRecoveryEventMappingAndPersistence() throws {
+        XCTAssertEqual(EngineEventKind(EQ_EVENT_OVERLOAD_RECOVERY), .overloadRecovery)
+        XCTAssertEqual(EngineEventKind.overloadRecovery.rawValue, "overload_recovery")
+
+        let recorder = DiagnosticsRecorder(directoryURL: tempDir)
+        recorder.recordEvent(sampleEvent(
+            index: 1,
+            kind: .overloadRecovery,
+            detail: "Active-playback overload detected; scheduling debounced tap recovery (debounce 350 ms, settle 250 ms)"
+        ))
+        recorder.flush()
+
+        let events = DiagnosticsRecorder.readRecentEvents(limit: 10, from: tempDir)
+        XCTAssertEqual(events.map(\.kind), [.overloadRecovery])
+        XCTAssertTrue(events[0].detail.contains("debounce 350 ms"))
     }
 }

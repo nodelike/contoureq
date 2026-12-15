@@ -20,15 +20,46 @@ extern "C" {
 #define EQ_WIRELESS_MIN_BUFFER_FRAMES 512
 #define EQ_OVERLOAD_BURST_THRESHOLD 3
 #define EQ_OVERLOAD_BURST_WINDOW_MS 2000
+#define EQ_OVERLOAD_ACTIVE_DEBOUNCE_MS 350
+#define EQ_OVERLOAD_ACTIVE_COOLDOWN_MS 10000
 #define EQ_REBUILD_SETTLE_MS 250
 #define EQ_SILENT_RECOVERY_SETTLE_MS 500
 #define EQ_SILENT_RECOVERY_MAX_ATTEMPTS 2
 #define EQ_SILENT_RECOVERY_TICKS 2
 #define EQ_SILENT_PERMISSION_TICKS 3
 #define EQ_RECENT_SIGNAL_WINDOW_MS 5000
+#define EQ_OVERLOAD_RECENT_SIGNAL_MS 2000
+#define EQ_OVERLOAD_WATCH_TICK_MS 1000
+#define EQ_OVERLOAD_WATCH_WINDOW_TICKS 5
+#define EQ_OVERLOAD_WATCH_SILENT_TICKS 2
+#define EQ_OVERLOAD_WATCH_CHOP_FAST_DROPOUTS 10
+#define EQ_OVERLOAD_WATCH_CHOP_DROPOUTS 4
+#define EQ_OVERLOAD_WATCH_CHOP_TICKS 2
+#define EQ_OVERLOAD_WATCH_HEALTHY_RATIO (0.50)
+#define EQ_OVERLOAD_WATCH_HEALTHY_MAX_DROPOUTS 1
+#define EQ_OVERLOAD_WATCH_HEALTHY_TICKS 3
+#define EQ_OVERLOAD_WATCH_MAX_RETRIES 2
+#define EQ_OVERLOAD_WATCH_RESET_HEALTHY_TICKS 3
 #define EQ_VOICE_CALL_ENTER_DEBOUNCE_MS 150
 #define EQ_VOICE_CALL_EXIT_HOLD_MS 1500
 #define EQ_MAX_EXCLUDED_VOICE_PROCESSES 16
+#define EQ_ABRUPT_ZERO_THRESHOLD (0.01f)
+#define EQ_ABRUPT_ZERO_MIN_RUN_FRAMES 16
+#define EQ_ABRUPT_ZERO_QUIET_DECAY_FRAMES 64
+#define EQ_TAP_DESYNC_LOUD_LINEAR EQ_ABRUPT_ZERO_THRESHOLD
+#define EQ_TAP_DESYNC_WINDOW_TICKS 6
+#define EQ_TAP_DESYNC_MIN_TICKS 3
+#define EQ_TAP_DESYNC_MAX_NONZERO_RATIO (0.35)
+#define EQ_TAP_DESYNC_MIN_DROPOUTS 2
+#define EQ_TAP_DESYNC_CHOP_FAST_DROPOUTS 20
+#define EQ_TAP_DESYNC_CHOP_DROPOUTS_PER_TICK 8
+#define EQ_TAP_DESYNC_CHOP_TICKS 2
+#define EQ_TAP_DESYNC_MAX_RETRIES 3
+#define EQ_TAP_DESYNC_HEALTHY_RATIO (0.50)
+#define EQ_TAP_DESYNC_HEALTHY_MAX_DROPOUTS 1
+#define EQ_TAP_DESYNC_HEALTHY_RESET_TICKS 5
+#define EQ_TAP_DESYNC_SILENCE_ARM_HEALTHY_TICKS 1
+#define EQ_TAP_DESYNC_ABRUPT_SILENCE_TICKS 2
 
 static const float EQ_BAND_FREQUENCIES[EQ_NUM_BANDS] = {
     32.0f, 64.0f, 125.0f, 250.0f, 500.0f,
@@ -81,8 +112,10 @@ typedef struct EqMetrics {
     uint64_t recovery_count;
     uint64_t callbacks_processed;
     uint64_t nonzero_callbacks;
+    uint64_t abrupt_zero_dropouts;
     uint64_t overload_count;
     uint64_t silent_recovery_count;
+    uint64_t desync_recovery_count;
     bool signal_active;
     bool clipping_prevented;
     uint32_t excluded_voice_process_count;
@@ -108,7 +141,17 @@ typedef enum EqEngineEventKind {
     EQ_EVENT_SLEEP = 12,
     EQ_EVENT_WAKE = 13,
     EQ_EVENT_ERROR = 14,
-    EQ_EVENT_VOICE_EXCLUSION_CHANGED = 15
+    EQ_EVENT_VOICE_EXCLUSION_CHANGED = 15,
+    EQ_EVENT_TAP_DESYNC_RECOVERY = 16,
+    EQ_EVENT_TAP_DESYNC_EXHAUSTED = 17,
+    EQ_EVENT_VOICE_EXCLUSION_IN_PLACE = 18,
+    EQ_EVENT_VOICE_EXCLUSION_IN_PLACE_FAILED = 19,
+    EQ_EVENT_OVERLOAD_SILENT_RECOVERY = 20,
+    EQ_EVENT_OVERLOAD_SILENT_EXHAUSTED = 21,
+    EQ_EVENT_OVERLOAD_CHOP_RECOVERY = 22,
+    EQ_EVENT_OVERLOAD_CHOP_EXHAUSTED = 23,
+    EQ_EVENT_MID_SESSION_SILENT_RECOVERY = 24,
+    EQ_EVENT_OVERLOAD_RECOVERY = 25
 } EqEngineEventKind;
 
 typedef struct EqEngineEvent {
@@ -154,8 +197,27 @@ void eq_dsp_compute_magnitude_curve(
     float* out_db,
     size_t count
 );
+typedef struct EqDspBlockStats {
+    float input_peak;
+    uint32_t abrupt_zero_dropouts;
+} EqDspBlockStats;
+
 void eq_dsp_process_interleaved(EqDsp* dsp, const float* in_lr, float* out_lr, uint32_t frames);
+EqDspBlockStats eq_dsp_process_interleaved_stats(
+    EqDsp* dsp,
+    const float* in_lr,
+    float* out_lr,
+    uint32_t frames
+);
 void eq_dsp_process_planar(
+    EqDsp* dsp,
+    const float* in_l,
+    const float* in_r,
+    float* out_l,
+    float* out_r,
+    uint32_t frames
+);
+EqDspBlockStats eq_dsp_process_planar_stats(
     EqDsp* dsp,
     const float* in_l,
     const float* in_r,
@@ -217,6 +279,19 @@ typedef struct EqOverloadBurst {
     uint32_t count;
 } EqOverloadBurst;
 
+typedef enum EqOverloadAction {
+    EQ_OVERLOAD_ACTION_IGNORE_IDLE = 0,
+    EQ_OVERLOAD_ACTION_SCHEDULE_ACTIVE_RECOVERY = 1,
+    EQ_OVERLOAD_ACTION_COALESCED = 2,
+    EQ_OVERLOAD_ACTION_COOLDOWN_WATCH = 3
+} EqOverloadAction;
+
+typedef struct EqOverloadPolicy {
+    int64_t last_active_recovery_ms;
+    bool has_active_recovery;
+    bool active_debounce_pending;
+} EqOverloadPolicy;
+
 typedef enum EqSilentTapAction {
     EQ_SILENT_ACTION_NONE = 0,
     EQ_SILENT_ACTION_RECOVER = 1,
@@ -233,6 +308,66 @@ typedef struct EqSilentTapPolicy {
     uint32_t recovery_attempts;
 } EqSilentTapPolicy;
 
+typedef enum EqTapDesyncAction {
+    EQ_TAP_DESYNC_ACTION_NONE = 0,
+    EQ_TAP_DESYNC_ACTION_RECOVER = 1,
+    EQ_TAP_DESYNC_ACTION_EXHAUSTED = 2
+} EqTapDesyncAction;
+
+typedef enum EqTapDesyncTrigger {
+    EQ_TAP_DESYNC_TRIGGER_NONE = 0,
+    EQ_TAP_DESYNC_TRIGGER_SPARSE = 1,
+    EQ_TAP_DESYNC_TRIGGER_CHOP = 2,
+    EQ_TAP_DESYNC_TRIGGER_ABRUPT_SILENCE = 3
+} EqTapDesyncTrigger;
+
+typedef struct EqTapDesyncTick {
+    uint64_t cb_delta;
+    uint64_t nz_delta;
+    uint64_t dropout_delta;
+} EqTapDesyncTick;
+
+typedef struct EqTapDesyncPolicy {
+    EqTapDesyncTick window[EQ_TAP_DESYNC_WINDOW_TICKS];
+    uint32_t window_head;
+    uint32_t window_count;
+    uint32_t chop_ticks;
+    uint32_t healthy_ticks;
+    uint32_t abrupt_silence_ticks;
+    uint32_t retries;
+    EqTapDesyncTrigger last_trigger;
+    bool had_active_playback;
+    bool abrupt_silence_armed;
+    bool exhausted_reported;
+    bool has_baseline;
+    uint64_t abrupt_silence_onset_dropouts;
+    uint64_t last_callbacks;
+    uint64_t last_nonzero_callbacks;
+    uint64_t last_abrupt_zero_dropouts;
+} EqTapDesyncPolicy;
+
+typedef enum EqOverloadWatchAction {
+    EQ_OVERLOAD_WATCH_ACTION_NONE = 0,
+    EQ_OVERLOAD_WATCH_ACTION_RECOVER = 1,
+    EQ_OVERLOAD_WATCH_ACTION_EXHAUSTED = 2
+} EqOverloadWatchAction;
+
+typedef struct EqOverloadWatchPolicy {
+    bool armed;
+    bool has_baseline;
+    bool exhausted_reported;
+    bool last_trigger_was_chop;
+    uint32_t elapsed_ticks;
+    uint32_t silent_ticks;
+    uint32_t chop_ticks;
+    uint32_t healthy_ticks;
+    uint32_t reset_healthy_ticks;
+    uint32_t retries;
+    uint64_t last_callbacks;
+    uint64_t last_nonzero_callbacks;
+    uint64_t last_abrupt_zero_dropouts;
+} EqOverloadWatchPolicy;
+
 typedef struct EqProcessAudioActivity {
     uint32_t process_object_id;
     bool is_self;
@@ -240,7 +375,21 @@ typedef struct EqProcessAudioActivity {
     bool running_output;
     bool has_input_device;
     bool outputs_to_target;
+    // The target output device is listed in the process's INPUT-scope device list. A
+    // VoiceProcessingIO unit opens the output device as its echo-cancellation reference,
+    // so this is set for VPIO calls and never for plain AUHAL apps (dictation tools such
+    // as Hex capture the mic and play a chime, but never list the speaker as an input).
+    bool target_in_input_scope;
 } EqProcessAudioActivity;
+
+// How a change to the set of excluded voice processes reaches the running tap.
+typedef enum EqTapExclusionUpdate {
+    EQ_TAP_EXCLUSION_UPDATE_NONE = 0,
+    // Rewrite kAudioTapPropertyDescription on the live tap: no teardown, no unmute gap.
+    EQ_TAP_EXCLUSION_UPDATE_IN_PLACE = 1,
+    // Tear the tap down and rebuild it with the new exclusion list.
+    EQ_TAP_EXCLUSION_UPDATE_REBUILD = 2
+} EqTapExclusionUpdate;
 
 typedef enum EqVoiceExclusionAction {
     EQ_VOICE_EXCLUSION_NO_CHANGE = 0,
@@ -275,6 +424,14 @@ int64_t eq_overload_backoff_next_delay_ms(EqOverloadBackoff* state, int64_t now_
 void eq_overload_backoff_record_recovery(EqOverloadBackoff* state, int64_t now_ms);
 void eq_overload_burst_reset(EqOverloadBurst* state);
 bool eq_overload_burst_record(EqOverloadBurst* state, int64_t now_ms);
+void eq_overload_policy_reset(EqOverloadPolicy* state);
+void eq_overload_policy_cancel_pending(EqOverloadPolicy* state);
+EqOverloadAction eq_overload_policy_evaluate(
+    EqOverloadPolicy* state,
+    bool has_recent_signal,
+    int64_t now_ms,
+    int64_t* out_delay_ms
+);
 void eq_silent_tap_reset_all(EqSilentTapPolicy* state);
 void eq_silent_tap_on_start(EqSilentTapPolicy* state);
 void eq_silent_tap_on_session_live(EqSilentTapPolicy* state);
@@ -283,6 +440,14 @@ void eq_silent_tap_prepare_rebuild(
     EqSilentTapPolicy* state,
     bool had_recent_signal,
     bool preserve_expect_signal
+);
+bool eq_tap_has_recent_signal_within_ms(
+    uint64_t callbacks,
+    uint64_t session_nonzero_callbacks,
+    uint64_t last_signal_callback,
+    double sample_rate,
+    uint32_t buffer_frames,
+    int64_t window_ms
 );
 bool eq_tap_has_recent_signal(
     uint64_t callbacks,
@@ -296,7 +461,59 @@ EqSilentTapAction eq_silent_tap_evaluate(
     bool session_has_signal,
     bool other_process_playing
 );
+void eq_tap_desync_reset(EqTapDesyncPolicy* state);
+void eq_tap_desync_on_session_live(
+    EqTapDesyncPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts
+);
+EqTapDesyncAction eq_tap_desync_evaluate(
+    EqTapDesyncPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts,
+    bool other_process_playing
+);
+bool eq_tap_desync_should_arm_silent_verify(const EqTapDesyncPolicy* state);
+void eq_overload_watch_reset(EqOverloadWatchPolicy* state);
+void eq_overload_watch_disarm(EqOverloadWatchPolicy* state);
+void eq_overload_watch_on_session_live(
+    EqOverloadWatchPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts
+);
+bool eq_overload_watch_on_overload(
+    EqOverloadWatchPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts,
+    bool had_recent_signal
+);
+EqOverloadWatchAction eq_overload_watch_evaluate(
+    EqOverloadWatchPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts,
+    bool other_process_playing
+);
+void eq_overload_watch_observe_playback(
+    EqOverloadWatchPolicy* state,
+    uint64_t callbacks,
+    uint64_t nonzero_callbacks,
+    uint64_t abrupt_zero_dropouts,
+    bool other_process_playing
+);
 bool eq_process_is_duplex_voice_candidate(const EqProcessAudioActivity* activity);
+EqTapExclusionUpdate eq_tap_exclusion_update_strategy(
+    bool tap_live,
+    bool in_place_rejected_this_session,
+    const uint32_t* applied_ids,
+    size_t applied_count,
+    const uint32_t* desired_ids,
+    size_t desired_count
+);
 void eq_voice_exclusion_reset(EqVoiceExclusionPolicy* state);
 void eq_voice_exclusion_mark_applied(
     EqVoiceExclusionPolicy* state,

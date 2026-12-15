@@ -505,9 +505,11 @@ public final class AudioController: ObservableObject {
             health: .init(
                 callbacks: metrics.callbacks_processed,
                 nonzeroCallbacks: metrics.nonzero_callbacks,
+                abruptZeroDropouts: metrics.abrupt_zero_dropouts,
                 overloadCount: metrics.overload_count,
                 recoveryCount: metrics.recovery_count,
                 silentRecoveryCount: metrics.silent_recovery_count,
+                desyncRecoveryCount: metrics.desync_recovery_count,
                 signalActive: metrics.signal_active,
                 inputPeakDb: metrics.input_peak_dbfs,
                 outputPeakDb: metrics.output_peak_dbfs,

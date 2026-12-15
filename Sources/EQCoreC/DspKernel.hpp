@@ -35,9 +35,10 @@ public:
     void setParams(const EqParams& params);
     void setBandMetering(bool enabled) noexcept;
 
-    // Input and output may be the same buffers.
-    void processInterleaved(const float* in_lr, float* out_lr, uint32_t frames) noexcept [[clang::nonblocking]];
-    void processPlanar(
+    // Input and output may be the same buffers. Returns linear peak abs of the sanitized input block
+    // plus any sample-accurate abrupt zero-run dropouts detected inside or across the block.
+    EqDspBlockStats processInterleaved(const float* in_lr, float* out_lr, uint32_t frames) noexcept [[clang::nonblocking]];
+    EqDspBlockStats processPlanar(
         const float* in_l,
         const float* in_r,
         float* out_l,
@@ -122,7 +123,7 @@ private:
     void publishTargets();
 
     // Audio thread.
-    void render(
+    EqDspBlockStats render(
         const float* in_l,
         const float* in_r,
         float* out_l,
@@ -136,6 +137,7 @@ private:
     void solveBands() noexcept [[clang::nonblocking]];
     void clearFilterState() noexcept [[clang::nonblocking]];
     void clearAnalyzerState() noexcept [[clang::nonblocking]];
+    void clearAbruptZeroState() noexcept [[clang::nonblocking]];
     void filterFrame(const double (&in)[kChannels], double (&out)[kChannels]) noexcept [[clang::nonblocking]];
     void analyzeBlock(
         const float* out_l,
@@ -175,6 +177,10 @@ private:
     double analyzer_ic1_[EQ_NUM_BANDS][kChannels] = {};
     double analyzer_ic2_[EQ_NUM_BANDS][kChannels] = {};
     double analyzer_env_[EQ_NUM_BANDS] = {};
+    bool had_loud_sample_ = false;
+    uint32_t quiet_frames_ = 0;
+    uint32_t zero_run_frames_ = 0;
+    bool zero_run_counted_ = false;
 
     // Published to control threads.
     std::atomic<float> effective_preamp_db_{0.0f};
